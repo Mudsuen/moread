@@ -103,4 +103,40 @@ final class ReaderCoreTests: XCTestCase {
         XCTAssertEqual(ContrastMath.textAlpha(brightness:2,opacity:2),1)
     }
 
+    func testChapterTextCacheBoundedLRUEvictionAndBudget() {
+        let bookA = Book(id: "A", title: "A", author: "", chapters: (0..<4).map { Chapter(title: "c\($0)", path: "c\($0).xhtml") }, directory: "/tmp/a", cover: nil)
+        let bookB = Book(id: "B", title: "B", author: "", chapters: [Chapter(title: "c0", path: "c0.xhtml")], directory: "/tmp/b", cover: nil)
+        let cache = ChapterTextCache(maxEntries: 2, maxUTF16Units: 12)
+        let k0 = ChapterTextCache.Key(book: bookA, chapter: 0)
+        let k1 = ChapterTextCache.Key(book: bookA, chapter: 1)
+        let k2 = ChapterTextCache.Key(book: bookA, chapter: 2)
+        let kb = ChapterTextCache.Key(book: bookB, chapter: 0)
+
+        cache.insert("12345", for: k0)
+        cache.insert("67890", for: k1)
+        XCTAssertEqual(cache.count, 2)
+        // Touch k0 so k1 becomes least recently used.
+        XCTAssertEqual(cache.text(for: k0), "12345")
+        cache.insert("abcde", for: k2)
+        XCTAssertEqual(cache.count, 2)
+        XCTAssertEqual(cache.text(for: k0), "12345")
+        XCTAssertNil(cache.text(for: k1))
+        XCTAssertEqual(cache.text(for: k2), "abcde")
+
+        // Oversized entry exceeding maxUTF16Units is never cached.
+        cache.insert(String(repeating: "x", count: 20), for: kb)
+        XCTAssertNil(cache.text(for: kb))
+        XCTAssertEqual(cache.count, 2)
+
+        // UTF-16 budget evicts oldest entry even when count <= maxEntries.
+        cache.insert("1234567890", for: kb)
+        XCTAssertEqual(cache.count, 1)
+        XCTAssertEqual(cache.text(for: kb), "1234567890")
+        XCTAssertEqual(cache.totalUTF16Units, 10)
+
+        cache.removeAll(forBookID: "B")
+        XCTAssertEqual(cache.count, 0)
+        XCTAssertEqual(cache.totalUTF16Units, 0)
+    }
+
 }

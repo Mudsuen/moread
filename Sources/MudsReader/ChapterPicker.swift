@@ -1,4 +1,5 @@
 import AppKit
+import MudsUI
 import ReaderCore
 
 final class ChapterTable: NSTableView {
@@ -53,7 +54,7 @@ final class ChapterTable: NSTableView {
             cell.identifier = id; let field = NSTextField(labelWithString:""); field.font = .systemFont(ofSize:12); field.lineBreakMode = .byTruncatingTail; field.translatesAutoresizingMaskIntoConstraints = false; cell.addSubview(field); cell.textField = field
             NSLayoutConstraint.activate([field.leadingAnchor.constraint(equalTo:cell.leadingAnchor,constant:7),field.trailingAnchor.constraint(equalTo:cell.trailingAnchor,constant:-7),field.centerYAnchor.constraint(equalTo:cell.centerYAnchor)])
         }
-        cell.textField?.stringValue = chapters[filtered[row]].title; cell.textField?.textColor = .labelColor; cell.toolTip = chapters[filtered[row]].title; return cell
+        cell.textField?.stringValue = chapters[filtered[row]].title; cell.textField?.textColor = MUTokens.AppKit.ink; cell.toolTip = chapters[filtered[row]].title; return cell
     }
     @objc private func choose() { guard filtered.indices.contains(table.selectedRow) else { return }; let index = filtered[table.selectedRow]; close(); onSelect?(index) }
 }

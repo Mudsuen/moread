@@ -40,6 +40,8 @@ final class XML: NSObject, XMLParserDelegate {
     }
 }
 public enum EPUB {
+    private static let invalidPercentRegex = try! NSRegularExpression(pattern: "%(?![0-9A-Fa-f]{2})")
+
     public static func safeURL(_ relative: String, under root: URL) throws -> URL {
         // ZIP entries and persisted Chapter.path are literal filesystem paths.
         guard !relative.hasPrefix("/"), !relative.contains("://"), !relative.contains("\0") else { throw ReaderError.invalid("EPUB 包含不安全的文件路径") }
@@ -50,7 +52,7 @@ public enum EPUB {
     }
     /// Converts an EPUB URL reference to one literal root-relative path. Never decode the result again.
     public static func relativePath(for reference: String, from base: URL, under root: URL) throws -> String {
-        guard reference.range(of: "%(?![0-9A-Fa-f]{2})", options: .regularExpression) == nil,
+        guard Self.invalidPercentRegex.firstMatch(in: reference, range: NSRange(reference.startIndex..., in: reference)) == nil,
               let components = URLComponents(string: reference), components.scheme == nil, components.host == nil,
               !reference.hasPrefix("/"),
               let decoded = String(reference.prefix { $0 != "?" && $0 != "#" }).removingPercentEncoding,

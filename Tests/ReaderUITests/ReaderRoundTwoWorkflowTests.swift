@@ -248,4 +248,54 @@ final class ReaderRoundTwoWorkflowTests: XCTestCase {
         panel.orderFront(nil); app.refreshVisibleSettings(); XCTAssertTrue(panel.contentView === content)
         try await finish(app)
     }
+
+    @MainActor func testImportPersistenceFailureRollsBackCatalogAndRemovesUnpackedDirectory() async throws {
+        let support = root.appendingPathComponent("rollback-support")
+        let sourceBook = try makeBook("SourceForRollback")
+        let sourceDir = URL(fileURLWithPath: sourceBook.directory)
+        let writer = ControlledReaderIO(failed: ["write"])
+        let app = ReaderApp(
+            support: support,
+            bookImporter: { _, library in try EPUB.importBookWithOpeningText(from: sourceDir, library: library) },
+            libraryWriter: { _, _ in try writer.call("write") }
+        )
+        try prepare(app)
+        var errors: [Error] = [], replies: [Bool] = []
+        app.errorHandler = { errors.append($0); app.persist() }
+        app.importURLs([sourceDir]) { replies.append($0) }
+        await app.waitForImports()
+
+        XCTAssertEqual(replies, [false])
+        XCTAssertTrue(app.state.books.isEmpty, "Failed persistence flush must roll back state.books")
+        XCTAssertNil(app.displayedBookID)
+        XCTAssertEqual(errors.count, 1)
+        XCTAssertEqual(writer.calls, ["write"])
+        let booksDir = support.appendingPathComponent("Books")
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: booksDir.path)) ?? []
+        XCTAssertTrue(remaining.isEmpty, "Failed persistence flush must delete unpacked Books/<uuid> directory")
+        app.window.close(); app.mini.close()
+    }
+
+    @MainActor func testChapterCacheAvoidsDuplicateDiskReadsOnRevisit() async throws {
+        let io = ControlledReaderIO()
+        let app = ReaderApp(
+            support: root.appendingPathComponent("cache-support"),
+            chapterLoader: { book, index in
+                try io.call("\(book.id):\(index)")
+                return try book.text(at: index)
+            }
+        )
+        try prepare(app)
+        let book = try makeBook("Cached", chapters: 3)
+        app.state.books = [book]
+
+        app.openBook(book, chapter: 0); await app.waitForChapterLoad()
+        app.openBook(book, chapter: 1); await app.waitForChapterLoad()
+        app.openBook(book, chapter: 0); await app.waitForChapterLoad()
+
+        XCTAssertEqual(io.calls, ["\(book.id):0", "\(book.id):1"])
+        XCTAssertEqual(app.currentChapter, 0)
+        XCTAssertTrue(app.currentText.hasPrefix("Cached chapter 0"))
+        try await finish(app)
+    }
 }

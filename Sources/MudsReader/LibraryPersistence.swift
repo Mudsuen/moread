@@ -24,6 +24,9 @@ import ReaderCore
 
     init(url: URL, writer: @escaping Writer = { try $0.save(to: $1) }) { self.url = url; self.writer = writer }
     func setBaseline(_ state: LibraryState) { precondition(task == nil); requested = state }
+    func resetRequestedAfterRollback(to state: LibraryState) {
+        if task == nil && pending == nil { requested = state }
+    }
 
     @discardableResult func submit(_ state: LibraryState, reportError: Bool = true, retryFailed: Bool = false) -> UInt64 {
         if requested == state {

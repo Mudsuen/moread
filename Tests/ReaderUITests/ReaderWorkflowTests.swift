@@ -111,23 +111,25 @@ final class ReaderWorkflowTests: XCTestCase {
     @MainActor func testSettingsTargetAndControlsFitTheirPanel() throws {
         _ = NSApplication.shared
         let app = ReaderApp(support:root)
-        let panel = NSPanel(contentRect:NSRect(x:100,y:100,width:336,height:347),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+        let panel = NSPanel(contentRect:NSRect(x:100,y:100,width:SettingsPanelView.panelWidth,height:380),styleMask:[.titled,.closable],backing:.buffered,defer:false)
         panel.isReleasedWhenClosed = false; app.settings = panel
         defer { panel.close() }
-        func descendants(_ view:NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+        var firstContentView: NSView?
         for tab in [0,1] {
             app.settingsTab = tab
             for section in 0...3 {
                 app.settingsSection = section; app.rebuildSettings(); panel.orderFrontRegardless()
                 panel.contentView!.layoutSubtreeIfNeeded(); panel.displayIfNeeded()
-                let root = panel.contentView!, views = descendants(root)
+                let root = try XCTUnwrap(panel.contentView)
+                if firstContentView == nil { firstContentView = root }
+                XCTAssertTrue(root === firstContentView, "SwiftUI hosting view must be reused across section/tab switches")
                 if section == 0 {
                     let title = tab == 0 ? "正常阅读排版" : "摸鱼小窗排版"
-                    XCTAssertTrue(views.contains { ($0 as? NSTextField)?.stringValue == title })
+                    XCTAssertEqual(app.settingsModel.headerTitle, title)
                 }
-                for slider in views.compactMap({ $0 as? NSSlider }) {
-                    XCTAssertTrue(root.bounds.contains(slider.convert(slider.bounds,to:root)))
-                }
+                let fitted = try XCTUnwrap(app.settingsHostController).sizeThatFits(in: NSSize(width: SettingsPanelView.panelWidth, height: 1200))
+                XCTAssertEqual(root.bounds.width, SettingsPanelView.panelWidth, accuracy: 1.0)
+                XCTAssertGreaterThanOrEqual(root.bounds.height + 1.0, fitted.height)
                 if let output = ProcessInfo.processInfo.environment["MOREAD_VERIFY_UI_OUTPUT"] {
                     let directory = URL(fileURLWithPath:output)
                     try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:true)
@@ -137,6 +139,37 @@ final class ReaderWorkflowTests: XCTestCase {
                 }
             }
         }
+    }
+
+    @MainActor func testCorruptLibraryQuarantinesAndRecoversCleanState() async throws {
+        let support = root.appendingPathComponent("corrupt-support")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        let app = ReaderApp(support: support)
+        let corrupt = Data("{bad json".utf8)
+        try corrupt.write(to: app.stateURL)
+        var notices: [Error] = []
+        app.errorHandler = { notices.append($0) }
+
+        let quarantined = app.loadLibraryWithRecovery(now: Date(timeIntervalSince1970: 1_700_000_000))
+        let backupURL = try XCTUnwrap(quarantined)
+        XCTAssertTrue(backupURL.lastPathComponent.hasPrefix("library.json.corrupt."))
+        XCTAssertEqual(try Data(contentsOf: backupURL), corrupt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: app.stateURL.path))
+        XCTAssertTrue(app.libraryLoaded)
+        XCTAssertEqual(app.state, LibraryState())
+        XCTAssertEqual(notices.count, 1)
+
+        // Recovered app must cleanly persist new state without clobbering the quarantine backup.
+        app.state.preferences.fontSize = 24
+        try await app.persistence.flush(app.state).get()
+        XCTAssertEqual(try LibraryState.load(from: app.stateURL).preferences.fontSize, 24)
+        XCTAssertEqual(try Data(contentsOf: backupURL), corrupt)
+    }
+
+    @MainActor func testDynamicAboutVersionReadsBundleMetadata() {
+        let info = ReaderApp.appVersionInfo()
+        XCTAssertFalse(info.shortVersion.isEmpty)
+        XCTAssertNotEqual(info.shortVersion, "1.3")
     }
 
     private func makeBook(name:String,chapters:Int) throws -> Book {

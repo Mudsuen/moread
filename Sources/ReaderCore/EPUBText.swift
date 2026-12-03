@@ -3,11 +3,25 @@ import Foundation
 extension EPUB {
     public static let textVersion = 2
 
+    private static let blockElements: Set<String> = [
+        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote",
+        "section", "article", "header", "footer", "ul", "ol", "table", "tr", "pre"
+    ]
+    private static let xmlEncodingDeclarationRegex = try! NSRegularExpression(
+        pattern: #"^<\?xml\s[^?]*\bencoding\s*=\s*(['"])([^'"]+)\1"#,
+        options: .caseInsensitive
+    )
+    private static let htmlEntities: [String: String] = [
+        "&nbsp;": "&#160;", "&mdash;": "&#8212;", "&ndash;": "&#8211;",
+        "&hellip;": "&#8230;", "&ldquo;": "&#8220;", "&rdquo;": "&#8221;",
+        "&lsquo;": "&#8216;", "&rsquo;": "&#8217;"
+    ]
+
     public static func plainText(_ data: Data) throws -> String {
         let source = try normalizedXML(data)
         let output = PlainTextOutput()
         var depth = 0, bodyDepth = 0, ignoredDepth = 0, preDepth = 0
-        let blocks: Set<String> = ["p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "blockquote", "section", "article", "header", "footer", "ul", "ol", "table", "tr", "pre"]
+        let blocks = Self.blockElements
         let parser = XML()
         parser.start = { name, attributes in
             depth += 1
@@ -60,8 +74,7 @@ extension EPUB {
         let payload = data.dropFirst(start)
         if kind != "UTF-8" { try validateUTF16(Array(payload), littleEndian: kind == "UTF-16LE") }
         guard var source = String(data: payload, encoding: encoding) else { throw ReaderError.invalid("EPUB 文字编码无效") }
-        let declaration = try NSRegularExpression(pattern: #"^<\?xml\s[^?]*\bencoding\s*=\s*(['"])([^'"]+)\1"#, options: .caseInsensitive)
-        if let match = declaration.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)), let range = Range(match.range(at: 2), in: source) {
+        if let match = Self.xmlEncodingDeclarationRegex.firstMatch(in: source, range: NSRange(source.startIndex..., in: source)), let range = Range(match.range(at: 2), in: source) {
             let declared = source[range].uppercased()
             guard declared == kind || (declared == "UTF-16" && kind.hasPrefix("UTF-16")) else { throw ReaderError.invalid("EPUB 文字编码与声明不一致") }
             source.replaceSubrange(range, with: "UTF-8")
@@ -83,7 +96,7 @@ extension EPUB {
     }
 
     private static func normalizeEntities(_ source: String) throws -> String {
-        let entities = ["&nbsp;": "&#160;", "&mdash;": "&#8212;", "&ndash;": "&#8211;", "&hellip;": "&#8230;", "&ldquo;": "&#8220;", "&rdquo;": "&#8221;", "&lsquo;": "&#8216;", "&rsquo;": "&#8217;"]
+        let entities = Self.htmlEntities
         var result = "", index = source.startIndex, checked = 0
         result.reserveCapacity(source.utf8.count)
         while index < source.endIndex {

@@ -428,4 +428,100 @@ final class ReaderUITests: XCTestCase {
         }
     }
 
+    @MainActor func testArrowVisibilityShortcutEventDrivenLifecycleAndFocusReset() {
+        let shortcut = ArrowVisibilityShortcut()
+        var toggles = 0
+        shortcut.toggle = { toggles += 1 }
+        shortcut.start()
+        XCTAssertTrue(shortcut.isMonitoring)
+        shortcut.check(left: true, right: false)
+        shortcut.resetKeyState()
+        // After focus-transition reset, right alone must not trigger a stale chord.
+        shortcut.check(left: false, right: true)
+        XCTAssertEqual(toggles, 0)
+        shortcut.stop()
+        XCTAssertFalse(shortcut.isMonitoring)
+    }
+
+    func testBackgroundContrastDownsamplesToTinyGrid() {
+        let dims = BackgroundContrast.captureDimensions(for: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        XCTAssertLessThanOrEqual(dims.width, BackgroundContrast.maxSampleWidth)
+        XCTAssertLessThanOrEqual(dims.height, BackgroundContrast.maxSampleHeight)
+        XCTAssertLessThanOrEqual(dims.width * dims.height, 512)
+
+        // Even a large 720x480 CGImage is downsampled cleanly and yields exact luminance.
+        let context = CGContext(data: nil, width: 720, height: 480, bitsPerComponent: 8, bytesPerRow: 720 * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        context.setFillColor(CGColor(gray: 1.0, alpha: 1.0))
+        context.fill(CGRect(x: 0, y: 0, width: 720, height: 480))
+        XCTAssertEqual(BackgroundContrast.luminance(of: context.makeImage()!)!, 1.0, accuracy: 0.01)
+    }
+
+    func testVisibleTextTopIsCachedAcrossRepeatedReadsAndInvalidatedOnPageTurn() {
+        _ = NSApplication.shared
+        let window = StealthWindow(contentRect: NSRect(x: 100, y: 100, width: 240, height: 120), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let view = ReaderSurface(frame: NSRect(x: 0, y: 0, width: 240, height: 120))
+        window.contentView = view
+        let content = String(repeating: "缓存首行屏幕纵坐标测试文本，避免高频重算字形边界。\n\n", count: 40)
+        view.display(content, fontSize: 12, brightness: 1, stealth: true, character: 0, dark: true, fontName: "system", lineHeight: 1.15, paragraphSpacing: 0, margin: 48)
+        let first = view.visibleTextTopOnScreen()
+        XCTAssertNotNil(first)
+        let countAfterFirst = view.visibleTextTopComputations
+        XCTAssertEqual(countAfterFirst, 1)
+        for _ in 0..<10 {
+            XCTAssertEqual(view.visibleTextTopOnScreen(), first)
+        }
+        XCTAssertEqual(view.visibleTextTopComputations, countAfterFirst, "Repeated hover checks must reuse cached textTop")
+        XCTAssertFalse(view.page(1))
+        XCTAssertNotNil(view.visibleTextTopOnScreen())
+        XCTAssertEqual(view.visibleTextTopComputations, countAfterFirst + 1, "Page turn must invalidate cached textTop")
+    }
+
+    func testInteractiveLiveResizeCoalescesFullPaginationAndFlushesLosslessly() {
+        _ = NSApplication.shared
+        let view = ReaderSurface(frame: NSRect(x: 0, y: 0, width: 360, height: 150))
+        let content = (0..<80).map { "第\($0)段 实时缩放合并分页，结束时恢复完整无损页码范围。" }.joined(separator: "\n\n")
+        view.display(content, fontSize: 11, brightness: 1, stealth: true, character: 600, dark: true, fontName: "system", lineHeight: 1.15, paragraphSpacing: 0, margin: 48)
+        let start = view.visibleCharacter()
+        let beforeDragCount = view.fullPaginationCount
+
+        view.setInteractiveReflow(true)
+        for width in stride(from: CGFloat(350), through: 220, by: -10) {
+            view.frame.size = NSSize(width: width, height: 140)
+            view.needsLayout = true
+            view.layoutSubtreeIfNeeded()
+            XCTAssertEqual(view.visibleCharacter(), start)
+        }
+        XCTAssertEqual(view.fullPaginationCount, beforeDragCount, "Rapid live-resize frames must coalesce full pagination")
+
+        view.setInteractiveReflow(false)
+        XCTAssertEqual(view.fullPaginationCount, beforeDragCount + 1)
+        XCTAssertEqual(view.visibleCharacter(), start)
+        var end = 0
+        for range in view.pageRanges {
+            XCTAssertEqual(range.location, end)
+            end = NSMaxRange(range)
+        }
+        XCTAssertEqual(end, (content as NSString).length)
+    }
+
+    func testWideDesktopMeasureCapsLineWidthAt720ptAndUsesMudsUICanvas() {
+        _ = NSApplication.shared
+        let view = ReaderSurface(frame: NSRect(x: 0, y: 0, width: 1440, height: 800))
+        view.display("宽屏桌面阅读行宽测试文本，确保不会拉成超长通栏。", fontSize: 20, brightness: 1, stealth: false, character: 0, dark: true, fontName: "serif", lineHeight: 1.45, paragraphSpacing: 6, margin: 48, mode: .scrolling)
+        let lineWidth = view.scroll.contentSize.width - view.text.textContainerInset.width * 2
+        XCTAssertEqual(lineWidth, ReaderSurface.maxReadingMeasure, accuracy: 1.0)
+
+        // MudsUI v0.3.0 APCA dark canvas (#0A0A0A) and glare-free ink (#EAECEF).
+        let bg = NSColor(cgColor: view.layer!.backgroundColor!)!.usingColorSpace(.sRGB)!
+        XCTAssertEqual(Int((bg.redComponent * 255).rounded()), 0x0A)
+        XCTAssertEqual(Int((bg.greenComponent * 255).rounded()), 0x0A)
+        XCTAssertEqual(Int((bg.blueComponent * 255).rounded()), 0x0A)
+        let ink = view.foregroundColor.usingColorSpace(.sRGB)!
+        XCTAssertEqual(Int((ink.redComponent * 255).rounded()), 0xEA)
+        XCTAssertEqual(Int((ink.greenComponent * 255).rounded()), 0xEC)
+        XCTAssertEqual(Int((ink.blueComponent * 255).rounded()), 0xEF)
+    }
+
 }

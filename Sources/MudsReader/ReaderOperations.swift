@@ -27,6 +27,25 @@ extension ReaderApp {
         if userInitiated { invalidateReadingIntent() } else { invalidateChapterLoad() }
         guard target.chapters.indices.contains(chapter) else { refreshLibrary(); showError(ReaderError.invalid("章节不存在")); return }
         if target.id != displayedBookID { chapterPicker?.close() }
+
+        let cacheKey = ChapterTextCache.Key(book: target, chapter: chapter)
+        if let cachedText = chapterCache.text(for: cacheKey) {
+            let migrated = position?.requiresTextMigration == true
+            let resolvedCharacter = migrated ? 0 : (position?.character ?? character)
+            let legacy = migrated ? position?.character : position?.legacyCharacter
+            commitChapter(
+                book: target,
+                chapter: chapter,
+                text: cachedText,
+                character: resolvedCharacter,
+                end: end,
+                legacyCharacter: legacy,
+                legacyChapter: migrated ? position?.chapter : position?.legacyChapter,
+                migrated: migrated
+            )
+            return
+        }
+
         let request = ChapterLoadRequest(generation: chapterGeneration, book: target, chapter: chapter, character: character, end: end, position: position)
         requestedChapter = request; pendingChapter = request
         guard chapterTask == nil else { return }
@@ -42,6 +61,7 @@ extension ReaderApp {
                 requestedChapter = nil
                 switch result {
                 case .success(let text):
+                    chapterCache.insert(text, for: ChapterTextCache.Key(book: request.book, chapter: request.chapter))
                     let migrated = request.position?.requiresTextMigration == true
                     let character = migrated ? 0 : (request.position?.character ?? request.character)
                     let legacy = migrated ? request.position?.character : request.position?.legacyCharacter
@@ -80,11 +100,21 @@ extension ReaderApp {
                     let result = await Task.detached(priority: .userInitiated) { Result { try importer(url, library) } }.value
                     switch result {
                     case .success(let imported):
+                        let previousBooks = state.books
                         state.books.append(imported.book)
                         recordPosition()
                         switch await persistence.flush(state) {
-                        case .success: lastSuccessful = imported
-                        case .failure(let error): failures.append("\(url.lastPathComponent)：书架未保存，\(error.localizedDescription)")
+                        case .success:
+                            chapterCache.insert(imported.text, for: ChapterTextCache.Key(book: imported.book, chapter: 0))
+                            lastSuccessful = imported
+                        case .failure(let error):
+                            // Roll back in-memory catalog and remove unpacked Books/<uuid> on disk.
+                            state.books = previousBooks
+                            chapterCache.removeAll(forBookID: imported.book.id)
+                            persistence.resetRequestedAfterRollback(to: state)
+                            let unpacked = URL(fileURLWithPath: imported.book.directory)
+                            await Self.removeUnpackedDirectoryIfOwned(unpacked, under: library)
+                            failures.append("\(url.lastPathComponent)：书架未保存，\(error.localizedDescription)")
                         }
                     case .failure(let error): failures.append("\(url.lastPathComponent)：\(error.localizedDescription)")
                     }
@@ -104,5 +134,15 @@ extension ReaderApp {
             importing = false; importTask = nil
         }
     }
+
+    private static func removeUnpackedDirectoryIfOwned(_ directory: URL, under library: URL) async {
+        let canonicalLibrary = library.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalTarget = directory.resolvingSymlinksInPath().standardizedFileURL
+        guard canonicalTarget.path.hasPrefix(canonicalLibrary.path + "/") else { return }
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: canonicalTarget)
+        }.value
+    }
+
     func waitForImports() async { await importTask?.value }
 }
