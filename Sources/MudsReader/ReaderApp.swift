@@ -825,7 +825,7 @@ import UniformTypeIdentifiers
 
     static func appVersionInfo(bundle: Bundle = .main) -> (shortVersion: String, buildVersion: String) {
         let short = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.3.9"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.4.0"
         let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? ""
         return (short, build)

@@ -10,9 +10,12 @@ if [[ -z "$reader_signing_identity" || "$reader_signing_identity" == "-" ]]; the
 fi
 swift build -c release
 bundle="$PWD/build/moread.app"
+app_version="$(tr -d '[:space:]' < "$PWD/VERSION")"
+app_build="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
+app_commit="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp .build/release/MudsReader "$bundle/Contents/MacOS/MudsReader"
-cat > "$bundle/Contents/Info.plist" <<'PLIST'
+cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -21,8 +24,9 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>moread</string>
 <key>CFBundleDisplayName</key><string>moread</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.3.9</string>
-<key>CFBundleVersion</key><string>17</string>
+<key>CFBundleShortVersionString</key><string>${app_version}</string>
+<key>CFBundleVersion</key><string>${app_build}</string>
+<key>MoreadSourceCommit</key><string>${app_commit}</string>
 <key>LSMinimumSystemVersion</key><string>15.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>
