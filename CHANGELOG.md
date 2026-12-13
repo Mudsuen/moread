@@ -2,6 +2,11 @@
 
 All notable changes to Mread (formerly moread / MudsReader) are documented in this file.
 
+## [1.4.2] - 2026-12-13
+
+### Changed
+- Upgraded `Mread` app icon to Option A high-readability bold-marker + warm-white hand-filled style on richer dusty-rose paper.
+
 ## [1.4.1] - 2026-12-13
 
 ### Changed
