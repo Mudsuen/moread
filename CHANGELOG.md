@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to moread are documented in this file.
+All notable changes to Mread (formerly moread / MudsReader) are documented in this file.
+
+## [1.4.1] - 2026-12-13
+
+### Changed
+- Rebranded user-facing display name to `Mread` (`CFBundleDisplayName`, `CFBundleName`, localized `InfoPlist.strings`) and adopted the unified M-series V1 hand-doodled blush-linen paper icon (`Resources/AppIcon.icns`), while preserving `com.muds.reader` bundle ID, signing identity, `MudsReader` binary, and existing book library.
 
 ## [1.4.0] - 2026-12-03
 

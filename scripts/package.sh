@@ -21,8 +21,9 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>MudsReader</string>
 <key>CFBundleIdentifier</key><string>com.muds.reader</string>
-<key>CFBundleName</key><string>moread</string>
-<key>CFBundleDisplayName</key><string>moread</string>
+<key>CFBundleName</key><string>Mread</string>
+<key>CFBundleDisplayName</key><string>Mread</string>
+<key>LSHasLocalizedDisplayName</key><true/>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${app_version}</string>
 <key>CFBundleVersion</key><string>${app_build}</string>
@@ -34,8 +35,16 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 <key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>EPUB Book</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string><key>LSItemContentTypes</key><array><string>org.idpf.epub-container</string></array><key>CFBundleTypeExtensions</key><array><string>epub</string></array></dict></array>
 </dict></plist>
 PLIST
-swift scripts/icon.swift "$PWD/build"
-iconutil -c icns build/AppIcon.iconset -o "$bundle/Contents/Resources/AppIcon.icns"
+if [[ -f "$PWD/Resources/AppIcon.icns" ]]; then
+  cp "$PWD/Resources/AppIcon.icns" "$bundle/Contents/Resources/AppIcon.icns"
+else
+  swift scripts/icon.swift "$PWD/build"
+  iconutil -c icns build/AppIcon.iconset -o "$bundle/Contents/Resources/AppIcon.icns"
+fi
+for lproj in en.lproj zh-Hans.lproj; do
+  mkdir -p "$bundle/Contents/Resources/$lproj"
+  printf 'CFBundleDisplayName = "Mread";\nCFBundleName = "Mread";\n' > "$bundle/Contents/Resources/$lproj/InfoPlist.strings"
+done
 codesign --force --sign "$reader_signing_identity" --timestamp=none "$bundle"
 codesign --verify --deep --strict "$bundle"
 echo "$bundle"
