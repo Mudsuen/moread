@@ -9,7 +9,7 @@ if [[ -z "$reader_signing_identity" || "$reader_signing_identity" == "-" ]]; the
   exit 1
 fi
 swift build -c release
-bundle="$PWD/build/moread.app"
+bundle="$PWD/build/Mread.app"
 app_version="$(tr -d '[:space:]' < "$PWD/VERSION")"
 app_build="$(git rev-list --count HEAD 2>/dev/null || echo 1)"
 app_commit="$(git rev-parse --short HEAD 2>/dev/null || echo dev)"
