@@ -14,16 +14,22 @@ final class StealthInteraction: NSView {
     var onInteractiveResizeChanged: ((Bool) -> Void)?
     var visuallyHidden = false {
         didSet {
+            if visuallyHidden { cancelInteractiveResize() }
             needsDisplay = true
             window?.invalidateCursorRects(for: self)
-            setAccessibilityRole(visuallyHidden ? .button : .group)
-            setAccessibilityLabel(visuallyHidden ? "双击恢复阅读" : "阅读窗口，可拖动或双击隐藏")
+            // Keep reading text exposed to VoiceOver while visible; expose a single restore button only when concealed.
+            setAccessibilityElement(visuallyHidden)
+            if visuallyHidden {
+                setAccessibilityRole(.button)
+                setAccessibilityLabel("双击恢复阅读")
+            }
         }
     }
     var focusText: (() -> Void)?
     private(set) var hovering = false
     var clearBackground = false
     private var hoverTrackingEnabled = false
+    private var pointerInNeighborhood = false
     nonisolated(unsafe) private var localPointerMonitor: Any?
     nonisolated(unsafe) private var globalPointerMonitor: Any?
     nonisolated(unsafe) private var coalesceWork: DispatchWorkItem?
@@ -40,7 +46,7 @@ final class StealthInteraction: NSView {
 
     override init(frame: NSRect) {
         super.init(frame: frame)
-        setAccessibilityElement(true)
+        setAccessibilityElement(false)
         setAccessibilityRole(.group)
         setAccessibilityLabel("阅读窗口，可拖动或双击隐藏")
     }
@@ -55,24 +61,42 @@ final class StealthInteraction: NSView {
 
     var isHoverTracking: Bool { hoverTrackingEnabled }
 
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { cancelInteractiveResize() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    func cancelInteractiveResize() {
+        let wasResizing = !resizing.isEmpty
+        pressed = nil
+        resizing = []
+        dragged = false
+        if wasResizing { onInteractiveResizeChanged?(false) }
+    }
+
     func setHoverTracking(_ enabled: Bool) {
         if enabled {
             hoverTrackingEnabled = true
             if localPointerMonitor == nil {
                 localPointerMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
-                    self?.schedulePointerUpdate()
+                    self?.handlePointerMovement()
                     return event
                 }
             }
             if globalPointerMonitor == nil {
                 globalPointerMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.schedulePointerUpdate() }
+                    guard Thread.isMainThread else { return }
+                    MainActor.assumeIsolated {
+                        self?.handlePointerMovement()
+                    }
                 }
             }
             updateHover()
             onPointerActivity?()
         } else {
             hoverTrackingEnabled = false
+            pointerInNeighborhood = false
+            cancelInteractiveResize()
             coalesceWork?.cancel()
             coalesceWork = nil
             if let localPointerMonitor { NSEvent.removeMonitor(localPointerMonitor) }
@@ -84,6 +108,16 @@ final class StealthInteraction: NSView {
                 needsDisplay = true
             }
         }
+    }
+
+    private func handlePointerMovement() {
+        guard hoverTrackingEnabled, let window, !isHidden, window.isVisible else { return }
+        let near = window.frame.insetBy(dx: -120, dy: -80)
+        let inNeighborhood = near.contains(NSEvent.mouseLocation)
+        // Fast-reject desktop mouse movement far outside the reader neighborhood.
+        guard inNeighborhood || hovering || pointerInNeighborhood else { return }
+        pointerInNeighborhood = inNeighborhood
+        schedulePointerUpdate()
     }
 
     private func schedulePointerUpdate() {
@@ -180,6 +214,7 @@ final class StealthInteraction: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         hovering = true
+        pointerInNeighborhood = true
         needsDisplay = true
         onPointerActivity?()
     }
@@ -193,6 +228,7 @@ final class StealthInteraction: NSView {
     override func mouseMoved(with event: NSEvent) {
         if !hovering {
             hovering = true
+            pointerInNeighborhood = true
             needsDisplay = true
         }
         if visuallyHidden {

@@ -1,14 +1,21 @@
 import AppKit
 
 struct HoverToolbarGeometry {
-    static func diameter(fontSize: CGFloat) -> CGFloat { fontSize * 1.5 }
+    static let minButtonDiameter: CGFloat = 22
+
+    static func diameter(fontSize: CGFloat) -> CGFloat {
+        max(minButtonDiameter, fontSize * 1.5)
+    }
+
     static func buttonFrame(index: Int, fontSize: CGFloat) -> NSRect {
         let diameter = diameter(fontSize: fontSize), gap = max(3, fontSize * 0.4)
         return NSRect(x: 2 + CGFloat(index) * (diameter + gap), y: 2, width: diameter, height: diameter)
     }
+
     static func size(fontSize: CGFloat) -> NSSize {
         NSSize(width: buttonFrame(index: 2, fontSize: fontSize).maxX + 2, height: diameter(fontSize: fontSize) + 4)
     }
+
     static func frame(reader: NSRect, screen: NSRect, fontSize: CGFloat = 9, textTop: CGFloat? = nil) -> NSRect {
         let gap: CGFloat = 1, size = Self.size(fontSize: fontSize)
         // Place visible symbols beside the first text line, rather than stacking
@@ -21,6 +28,7 @@ struct HoverToolbarGeometry {
         if screen.contains(left) { return left }
         return NSRect(x: max(screen.minX, min(reader.minX + 2, screen.maxX - size.width)), y: max(screen.minY, min(reader.minY - gap - size.height, screen.maxY - size.height)), width: size.width, height: size.height)
     }
+
     static func contains(_ point: NSPoint, reader: NSRect, toolbar: NSRect) -> Bool {
         if reader.contains(point) || toolbar.contains(point) { return true }
         if toolbar.minY >= reader.maxY { return NSRect(x: toolbar.minX, y: reader.maxY, width: toolbar.width, height: toolbar.minY - reader.maxY).contains(point) }
@@ -44,7 +52,25 @@ private final class HoverPanel: NSPanel {
 }
 
 private final class TransparentToolbarView: NSView {
+    var showBackdrop = false { didSet { if showBackdrop != oldValue { needsDisplay = true } } }
+    var foregroundIsLight = true { didSet { if foregroundIsLight != oldValue { needsDisplay = true } } }
+
     override func draw(_ rect: NSRect) {
+        if showBackdrop {
+            let pill = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+            let fill = foregroundIsLight
+                ? NSColor(srgbRed: 0.06, green: 0.06, blue: 0.07, alpha: 0.62)
+                : NSColor(srgbRed: 0.96, green: 0.96, blue: 0.96, alpha: 0.72)
+            let stroke = foregroundIsLight
+                ? NSColor(srgbRed: 0.92, green: 0.93, blue: 0.94, alpha: 0.14)
+                : NSColor(srgbRed: 0.09, green: 0.09, blue: 0.10, alpha: 0.12)
+            fill.setFill()
+            pill.fill()
+            stroke.setStroke()
+            pill.lineWidth = 1
+            pill.stroke()
+            return
+        }
         NSColor(white: 0.5, alpha: 0.005).setFill()
         bounds.fill()
     }
@@ -53,7 +79,7 @@ private final class TransparentToolbarView: NSView {
 final class FloatingCircleButton: NSButton {
     var symbol = "list.bullet" { didSet { needsDisplay = true } }
     var foreground = NSColor.labelColor { didSet { needsDisplay = true } }
-    private var hovering = false
+    private(set) var hovering = false
     private var tracking: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
@@ -65,6 +91,12 @@ final class FloatingCircleButton: NSButton {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
+
+    func resetHover() {
+        guard hovering else { return }
+        hovering = false
+        needsDisplay = true
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -120,12 +152,14 @@ final class FloatingCircleButton: NSButton {
     /// needs zero standalone polling timers or duplicate monitors.
     var usesExternalPointerDriver = false
 
+    private let toolbarView: TransparentToolbarView
     nonisolated(unsafe) private var leaveWork: DispatchWorkItem?
     nonisolated(unsafe) private var standaloneLocalMonitor: Any?
     nonisolated(unsafe) private var standaloneGlobalMonitor: Any?
     private var visibility = HoverVisibility()
     private var enabled = false
     private var fontSize: CGFloat = 9
+    private(set) var showsBackdrop = false
 
     init(reader: NSWindow) {
         self.reader = reader
@@ -135,7 +169,7 @@ final class FloatingCircleButton: NSButton {
             backing: .buffered,
             defer: false
         )
-        panel.title = "moread · 阅读工具"
+        panel.title = "Mread · 阅读工具"
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
@@ -143,6 +177,7 @@ final class FloatingCircleButton: NSButton {
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         let root = TransparentToolbarView(frame: NSRect(origin: .zero, size: HoverToolbarGeometry.size(fontSize: 9)))
+        toolbarView = root
         panel.contentView = root
         buttons = (0..<3).map { index in
             let b = FloatingCircleButton(frame: HoverToolbarGeometry.buttonFrame(index: index, fontSize: 9))
@@ -157,8 +192,8 @@ final class FloatingCircleButton: NSButton {
             b.symbol = ["list.bullet", "textformat.size", "pin.fill"][index]
             b.target = self
             b.action = #selector(activate(_:))
-            b.toolTip = ["目录 ⌘F", "格式设置 ⌘,", "取消置顶"][index]
-            b.setAccessibilityLabel(["目录", "格式设置", "取消置顶"][index])
+            b.toolTip = ["目录 ⌘F", "阅读设置 ⌘,", "取消置顶"][index]
+            b.setAccessibilityLabel(["目录", "阅读设置", "取消置顶"][index])
         }
     }
 
@@ -168,9 +203,14 @@ final class FloatingCircleButton: NSButton {
         if let standaloneGlobalMonitor { NSEvent.removeMonitor(standaloneGlobalMonitor) }
     }
 
-    func update(enabled: Bool, pinned: Bool, tint: NSColor, fontSize: CGFloat = 9) {
+    func update(enabled: Bool, pinned: Bool, tint: NSColor, fontSize: CGFloat = 9, showBackdrop: Bool = false) {
         self.enabled = enabled
         self.fontSize = fontSize
+        self.showsBackdrop = showBackdrop
+        let opaqueTint = tint.withAlphaComponent(1)
+        let whiteComponent = opaqueTint.usingColorSpace(.genericGray)?.whiteComponent ?? 0.5
+        toolbarView.showBackdrop = showBackdrop
+        toolbarView.foregroundIsLight = whiteComponent >= 0.5
         for (index, button) in buttons.enumerated() {
             button.frame = HoverToolbarGeometry.buttonFrame(index: index, fontSize: fontSize)
             button.needsDisplay = true
@@ -178,7 +218,7 @@ final class FloatingCircleButton: NSButton {
         buttons[2].symbol = pinned ? "pin.fill" : "pin"
         buttons[2].toolTip = pinned ? "取消置顶" : "置顶"
         buttons[2].setAccessibilityLabel(pinned ? "取消置顶" : "置顶")
-        for b in buttons { b.foreground = tint.withAlphaComponent(1) }
+        for b in buttons { b.foreground = opaqueTint }
         guard enabled else { stop(); return }
         if !usesExternalPointerDriver {
             installStandaloneMonitorsIfNeeded()
@@ -197,7 +237,13 @@ final class FloatingCircleButton: NSButton {
         }
         if standaloneGlobalMonitor == nil {
             standaloneGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.refresh() }
+                guard Thread.isMainThread else { return }
+                MainActor.assumeIsolated {
+                    guard let self, let reader = self.reader else { return }
+                    let near = reader.frame.insetBy(dx: -120, dy: -80)
+                    guard self.panel.isVisible || near.contains(NSEvent.mouseLocation) else { return }
+                    self.refresh()
+                }
             }
         }
     }
@@ -221,6 +267,7 @@ final class FloatingCircleButton: NSButton {
     private func hide() {
         leaveWork?.cancel()
         leaveWork = nil
+        for button in buttons { button.resetHover() }
         panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
     }

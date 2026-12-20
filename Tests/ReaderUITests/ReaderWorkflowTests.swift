@@ -174,6 +174,148 @@ final class ReaderWorkflowTests: XCTestCase {
         let info = ReaderApp.appVersionInfo()
         XCTAssertFalse(info.shortVersion.isEmpty)
         XCTAssertNotEqual(info.shortVersion, "1.3")
+        XCTAssertNotEqual(info.shortVersion, "1.4.0")
+
+        let custom = ReaderApp.appVersionInfo(infoDictionary: [
+            "CFBundleShortVersionString": "2.3.4",
+            "CFBundleVersion": "99",
+        ])
+        XCTAssertEqual(custom.shortVersion, "2.3.4")
+        XCTAssertEqual(custom.buildVersion, "99")
+
+        let fallback = ReaderApp.appVersionInfo(infoDictionary: [:])
+        XCTAssertEqual(fallback.shortVersion, ReaderApp.fallbackShortVersion)
+        XCTAssertEqual(fallback.shortVersion, "1.4.4")
+        XCTAssertEqual(fallback.buildVersion, "")
+    }
+
+    @MainActor func testEmptyLibraryDisablesStealthLaunchAndHeaderControls() throws {
+        _ = NSApplication.shared
+        let suiteName = "mread-stealth-empty-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: "StealthMode")
+
+        let app = ReaderApp(support: root.appendingPathComponent("empty-stealth"))
+        try app.loadLibrary()
+        app.buildWindow()
+        app.buildMini()
+        app.refreshLibrary()
+        defer { app.window.close(); app.mini.close() }
+
+        XCTAssertFalse(app.resolvedInitialStealthMode(defaults: defaults), "Empty library must open normal window even when StealthMode is true")
+        XCTAssertTrue(app.topHairline?.isHidden == true)
+        XCTAssertTrue(app.prevPageButton?.isHidden == true)
+        XCTAssertTrue(app.nextPageButton?.isHidden == true)
+        XCTAssertEqual(app.titleLabel.stringValue, "Mread")
+
+        // Sidebar toggle clears .fullSizeContentView traffic lights when collapsed, and shifts back when expanded.
+        if app.sidebarWidth?.constant == 0 { app.toggleSidebar() }
+        XCTAssertEqual(app.sidebarToggleLeading?.constant, 78)
+        app.toggleSidebar()
+        XCTAssertEqual(app.sidebarToggleLeading?.constant, 20)
+
+        let book = try makeBook(name: "Loaded", chapters: 2)
+        app.state.books = [book]
+        app.state.selectedBook = book.id
+        XCTAssertTrue(app.resolvedInitialStealthMode(defaults: defaults))
+    }
+
+    @MainActor func testDynamicContextMenuAuxiliaryCloseAndEscRouting() throws {
+        _ = NSApplication.shared
+        let app = ReaderApp(support: root.appendingPathComponent("routing"))
+        try app.loadLibrary()
+        app.buildWindow()
+        app.buildMini()
+        defer { app.window.close(); app.mini.close(); app.settings?.close() }
+
+        // Dynamic context menu reflects live stealth Quit inclusion and permission item.
+        app.isStealth = false
+        let normalMenu = try XCTUnwrap(app.normalSurface.text.contextMenuProvider?())
+        XCTAssertFalse(normalMenu.items.contains { $0.title == "退出 Mread" })
+        app.isStealth = true
+        let stealthMenu = try XCTUnwrap(app.miniSurface.text.contextMenuProvider?())
+        XCTAssertTrue(stealthMenu.items.contains { $0.title == "退出 Mread" })
+        let statusMenu = app.contextMenu(includeQuit: true)
+        XCTAssertTrue(statusMenu.items.contains { $0.title == "退出 Mread" })
+
+        // Closing an auxiliary window (e.g. About panel) closes it without hiding the reader.
+        app.isStealth = false
+        app.window.orderFront(nil)
+        let aux = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 260, height: 180), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        aux.isReleasedWhenClosed = false
+        aux.orderFront(nil)
+        app.closeReaderWindow(aux)
+        XCTAssertFalse(aux.isVisible)
+        XCTAssertTrue(app.window.isVisible)
+
+        // focusSearch reveals hidden reader when a book is present.
+        let book = try makeBook(name: "SearchBook", chapters: 2)
+        app.state.books = [book]
+        app.state.selectedBook = book.id
+        app.window.orderOut(nil)
+        app.focusSearch()
+        XCTAssertTrue(app.window.isVisible)
+        XCTAssertEqual(app.sidebarWidth?.constant, 0)
+
+        // Esc in ChapterTable and DismissablePanel invokes cancel cleanly.
+        var tableCancelled = false
+        app.table.onCancel = { tableCancelled = true }
+        let esc = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53)!
+        app.table.keyDown(with: esc)
+        XCTAssertTrue(tableCancelled)
+
+        var panelCancelled = false
+        let dismissable = DismissablePanel(contentRect: NSRect(x: 0, y: 0, width: 200, height: 120), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        dismissable.onCancel = { panelCancelled = true }
+        XCTAssertTrue(dismissable.performKeyEquivalent(with: esc))
+        XCTAssertTrue(panelCancelled)
+    }
+
+    @MainActor func testChapterPickerPlacementEmptyStateAndSettingsPreviewAndAX() throws {
+        _ = NSApplication.shared
+        let screen = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        let panelSize = NSSize(width: 296, height: 360)
+        let topAnchor = NSRect(x: 100, y: 600, width: 200, height: 80)
+        let belowOrigin = ChapterPicker.frameOrigin(panelSize: panelSize, near: topAnchor, screen: screen)
+        XCTAssertEqual(belowOrigin.y, topAnchor.minY - panelSize.height - 6, accuracy: 0.5)
+
+        let bottomAnchor = NSRect(x: 100, y: 40, width: 200, height: 80)
+        let flippedOrigin = ChapterPicker.frameOrigin(panelSize: panelSize, near: bottomAnchor, screen: screen)
+        XCTAssertEqual(flippedOrigin.y, bottomAnchor.maxY + 6, accuracy: 0.5, "ChapterPicker must flip above anchor near screen bottom")
+
+        let picker = ChapterPicker()
+        let book = try makeBook(name: "PickerBook", chapters: 3)
+        picker.present(book: book, chapter: 1, near: topAnchor, screen: screen)
+        defer { picker.close() }
+        XCTAssertTrue(picker.emptyLabel.isHidden)
+        picker.search.stringValue = "NoMatchingChapterXYZ"
+        picker.reload()
+        XCTAssertTrue(picker.filtered.isEmpty)
+        XCTAssertEqual(picker.table.selectedRow, -1)
+        XCTAssertFalse(picker.emptyLabel.isHidden)
+
+        // Settings preview & AX trust model checks + toggleStealth tab sync.
+        let app = ReaderApp(support: root.appendingPathComponent("settings-model"))
+        try app.loadLibrary()
+        app.buildWindow()
+        app.buildMini()
+        defer { app.window.close(); app.mini.close(); app.settings?.close() }
+        app.state.books = [book]
+        app.state.selectedBook = book.id
+        app.accessibilityTrustedProvider = { false }
+        app.showSettings()
+        XCTAssertFalse(app.settingsModel.accessibilityTrusted)
+        XCTAssertEqual(app.settingsTab, 0)
+
+        app.state.preferences.theme = "dark"
+        app.state.preferences.stealthFontName = "mono"
+        app.state.preferences.brightness = 0
+        app.toggleStealth()
+        XCTAssertEqual(app.settingsTab, 1, "toggleStealth must sync settingsTab while Settings is visible")
+        XCTAssertEqual(app.settingsModel.previewFontName, "mono")
+        XCTAssertTrue(app.settingsModel.previewIsDark(systemDark: false))
+        XCTAssertEqual(app.settingsModel.previewTextAlpha, 0, accuracy: 0.0001)
     }
 
     private func makeBook(name:String,chapters:Int) throws -> Book {

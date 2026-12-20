@@ -2,6 +2,24 @@
 
 All notable changes to Mread (formerly moread / MudsReader) are documented in this file.
 
+## [1.4.4] - 2026-12-20
+
+### Fixed
+- Eliminated import rollback race by flushing a candidate library snapshot before mutating `state.books` and discarding stale rollback snapshots.
+- Expanded XHTML named entity decoding to the standard HTML4/XHTML entity table with an entity-free fast path.
+- Prevented empty-library launches with `StealthMode` enabled from opening an empty borderless stealth window.
+- Gated local and global `←+→` visibility chord tracking on unmodified arrow keys and surfaced Accessibility trust status and authorization in Settings.
+- Switched right-click menus to live dynamic providers so screen-permission status and Quit items stay accurate.
+- Guarded `.scrolling` 0-glyph layout access and tiny-height pagination against crashes and dropped text.
+- Resolved AppKit `CGColor` tokens inside `effectiveAppearance`, synced `ChapterPicker` on appearance updates, and replaced `AppleInterfaceThemeChangedNotification` with KVO on `NSApp.effectiveAppearance`.
+- Hardened EPUB parsing (`<nav>` href reset, per-`<EncryptedData>` DRM checks, first non-empty NCX labels, resilient cover paths, primary `<dc:title>` and `" / "`-joined `<dc:creator>`, zip-bomb uncompressed size cap) and clamped book chapter indices on load/switch.
+- Fixed keyboard and panel routing (`⌘F` reveal when hidden/concealed, `⌘W` closing active auxiliary windows, `Esc` closing `ChapterTable`, `ChapterPicker`, and Settings).
+
+### Improved
+- Completed `Mread` display branding across UI chrome, menus, About panel, hover toolbar, and docs while keeping `MudsReader` / `com.muds.reader` intact.
+- Polished normal window header spacing, title truncation, empty-state `.primary` CTA hierarchy, effective `"留白"` margin adjustments across desktop widths, MudsUI controls/focus borders, Settings preview/status layout, `HoverToolbar` hit targets and non-adaptive backdrop, and `ChapterPicker` placement, `#N` numbering, and empty-filter state.
+- Reduced idle CPU and improved accessibility: zero-Task pointer neighborhood filtering, paused `BackgroundContrast` timer on permission/occlusion/sleep, Reduce Motion support, and VoiceOver reading-text passthrough.
+
 ## [1.4.3] - 2026-12-20
 
 ### Improved

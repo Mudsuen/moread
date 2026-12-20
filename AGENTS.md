@@ -1,8 +1,9 @@
-# moread
+# Mread
 
-- Own the native macOS EPUB reader in this independent repository.
-- Display name: `moread`. Preserve the `MudsReader` package/executable,
-  `com.muds.reader` bundle identifier and existing application-support data.
+- Display: `Mread` | Internal: `MudsReader` / `com.muds.reader`
+- Own the native macOS EPUB reader in this independent repository. Preserve the
+  `MudsReader` package/executable, `com.muds.reader` bundle identifier and
+  existing `~/Library/Application Support/MudsReader` data.
 - `ReaderCore` owns book parsing and reading state; `Sources/MudsReader` owns
   native windows, controls and rendering. Read the relevant tests before changing
   behavior. Use synthetic text and books for verification.

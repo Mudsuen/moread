@@ -16,14 +16,20 @@ struct BackgroundSample {
 
     var onSample: ((BackgroundSample) -> Void)?
     var onStatus: ((Status) -> Void)?
+    var preflightScreenCapture: () -> Bool = { CGPreflightScreenCaptureAccess() }
     private(set) var status: Status = .idle {
         didSet { if status != oldValue { onStatus?(status) } }
     }
 
     private weak var window: NSWindow?
     nonisolated(unsafe) private var timer: Timer?
+    nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenSleepObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var screenWakeObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var activeObserver: NSObjectProtocol?
     private var capturing = false
     private var enabled = false
+    private var screenAsleep = false
     private var generation = 0
     private var content: SCShareableContent?
     private var contentDate = Date.distantPast
@@ -32,8 +38,14 @@ struct BackgroundSample {
     private var lastMedian: Double?
     private var stableSamples = 0
 
+    var isTimerRunning: Bool { timer != nil }
+
     deinit {
         timer?.invalidate()
+        if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        if let screenSleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(screenSleepObserver) }
+        if let screenWakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(screenWakeObserver) }
     }
 
     nonisolated static func captureDimensions(for rect: CGRect) -> (width: Int, height: Int) {
@@ -44,27 +56,29 @@ struct BackgroundSample {
     }
 
     func update(window: NSWindow, enabled: Bool) {
+        let windowChanged = self.window !== window
         self.window = window
         self.enabled = enabled
         guard enabled, window.isVisible, !NSApp.isHidden else { stop(); return }
-        if timer == nil {
-            let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
-                Task { @MainActor in await self?.sample(force: false) }
-            }
-            t.tolerance = 0.12
-            timer = t
-            RunLoop.main.add(t, forMode: .common)
+        installObserversIfNeeded(for: window, forceReinstallOcclusion: windowChanged)
+        guard preflightScreenCapture() else {
+            lastCaptureDate = Date()
+            status = .needsPermission
+            pauseTimer()
+            return
         }
         let moved = window.frame != lastSampledFrame
         if moved { stableSamples = 0 }
+        syncTimer()
         Task { await sample(force: moved || status == .idle) }
     }
 
     func stop() {
         enabled = false
+        screenAsleep = false
         generation += 1
-        timer?.invalidate()
-        timer = nil
+        pauseTimer()
+        removeObservers()
         lastSampledFrame = .zero
         lastMedian = nil
         stableSamples = 0
@@ -72,15 +86,130 @@ struct BackgroundSample {
     }
 
     func requestPermission() {
-        if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
-        if !CGPreflightScreenCaptureAccess() {
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+        if !preflightScreenCapture() { _ = CGRequestScreenCaptureAccess() }
+        if !preflightScreenCapture() {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
             status = .needsPermission
+            pauseTimer()
         } else {
             content = nil
             lastCaptureDate = .distantPast
+            syncTimer()
             Task { await sample(force: true) }
         }
+    }
+
+    func setScreenAsleepForTesting(_ asleep: Bool) {
+        screenAsleep = asleep
+        syncTimer()
+    }
+
+    private func pauseTimer() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func syncTimer() {
+        let shouldPoll = enabled
+            && !screenAsleep
+            && status != .needsPermission
+            && window?.isVisible == true
+            && !NSApp.isHidden
+            && window?.occlusionState.contains(.visible) == true
+        if shouldPoll {
+            guard timer == nil else { return }
+            let t = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+                Task { @MainActor in await self?.sample(force: false) }
+            }
+            t.tolerance = 0.12
+            timer = t
+            RunLoop.main.add(t, forMode: .common)
+        } else {
+            pauseTimer()
+        }
+    }
+
+    private func installObserversIfNeeded(for window: NSWindow, forceReinstallOcclusion: Bool) {
+        if forceReinstallOcclusion, let occlusionObserver {
+            NotificationCenter.default.removeObserver(occlusionObserver)
+            self.occlusionObserver = nil
+        }
+        if occlusionObserver == nil {
+            occlusionObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.syncTimer()
+                    if self.enabled, !self.screenAsleep, self.status != .needsPermission,
+                       self.window?.occlusionState.contains(.visible) == true {
+                        await self.sample(force: false)
+                    }
+                }
+            }
+        }
+        if screenSleepObserver == nil {
+            screenSleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidSleepNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.screenAsleep = true
+                    self.pauseTimer()
+                }
+            }
+        }
+        if screenWakeObserver == nil {
+            screenWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.screensDidWakeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.screenAsleep = false
+                    self.syncTimer()
+                    if self.enabled, self.status != .needsPermission {
+                        await self.sample(force: true)
+                    }
+                }
+            }
+        }
+        if activeObserver == nil {
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, self.enabled, self.status == .needsPermission else { return }
+                    if self.preflightScreenCapture() {
+                        self.content = nil
+                        self.lastCaptureDate = .distantPast
+                        self.status = .idle
+                        self.syncTimer()
+                        await self.sample(force: true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func removeObservers() {
+        if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
+        occlusionObserver = nil
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
+        activeObserver = nil
+        if let screenSleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(screenSleepObserver) }
+        screenSleepObserver = nil
+        if let screenWakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(screenWakeObserver) }
+        screenWakeObserver = nil
     }
 
     private func minimumSampleInterval(for frame: NSRect) -> TimeInterval {
@@ -91,8 +220,11 @@ struct BackgroundSample {
 
     private func sample(force: Bool) async {
         guard enabled, let window, window.isVisible, !NSApp.isHidden else { stop(); return }
-        // Skip ScreenCaptureKit work whenever the stealth window is occluded (another window/space/lock).
-        guard window.occlusionState.contains(.visible) else { return }
+        // Pause sampling whenever display sleeps or stealth window is occluded (another space/lock).
+        guard !screenAsleep, window.occlusionState.contains(.visible) else {
+            pauseTimer()
+            return
+        }
         guard !capturing else { return }
 
         let now = Date()
@@ -101,9 +233,10 @@ struct BackgroundSample {
             return
         }
 
-        guard CGPreflightScreenCaptureAccess() else {
+        guard preflightScreenCapture() else {
             lastCaptureDate = now
             status = .needsPermission
+            pauseTimer()
             return
         }
         guard let screen = window.screen,
@@ -118,7 +251,7 @@ struct BackgroundSample {
         defer {
             capturing = false
             // A move during the asynchronous capture invalidates that image. Resample once moved.
-            if enabled, window.isVisible, window.occlusionState.contains(.visible), window.frame != sampledFrame {
+            if enabled, !screenAsleep, window.isVisible, window.occlusionState.contains(.visible), window.frame != sampledFrame {
                 Task { await sample(force: true) }
             }
         }
@@ -158,11 +291,11 @@ struct BackgroundSample {
             config.capturesAudio = false
 
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            guard token == generation, enabled, window.isVisible, window.occlusionState.contains(.visible), window.frame == frame else {
+            guard token == generation, enabled, !screenAsleep, window.isVisible, window.occlusionState.contains(.visible), window.frame == frame else {
                 return
             }
             let sample = await Task.detached(priority: .utility) { Self.sample(of: image, windowFrame: frame) }.value
-            guard token == generation, enabled, window.isVisible, window.occlusionState.contains(.visible), window.frame == frame else {
+            guard token == generation, enabled, !screenAsleep, window.isVisible, window.occlusionState.contains(.visible), window.frame == frame else {
                 return
             }
             guard let sample else {
@@ -177,6 +310,7 @@ struct BackgroundSample {
             lastSampledFrame = frame
             lastMedian = sample.median
             status = .active
+            syncTimer()
             onSample?(sample)
         } catch {
             if token == generation {

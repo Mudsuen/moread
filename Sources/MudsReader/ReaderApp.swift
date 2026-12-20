@@ -1,15 +1,18 @@
 import AppKit
+import ApplicationServices
 import MudsUI
 import ReaderCore
 import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor final class ReaderApp: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSMenuItemValidation {
+    static let fallbackShortVersion = "1.4.4"
+
     var window: NSWindow!
     var mini: StealthWindow!
     let normalSurface = ReaderSurface(frame: .zero), miniSurface = ReaderSurface(frame: .zero)
-    let table = ChapterTable(), search = NSSearchField(), bookPicker = NSPopUpButton()
-    let titleLabel = NSTextField(labelWithString: "moread"), subtitleLabel = NSTextField(labelWithString: "")
+    let table = ChapterTable(), search = ReaderSearchField(), bookPicker = NSPopUpButton()
+    let titleLabel = NSTextField(labelWithString: "Mread"), subtitleLabel = NSTextField(labelWithString: "")
     let progressLabel = NSTextField(labelWithString: ""), chapterLabel = NSTextField(labelWithString: "")
     var state = LibraryState(), currentChapter = 0, filtered: [Int] = []
     var currentText = "" {
@@ -18,7 +21,8 @@ import UniformTypeIdentifiers
     private var chapterLength = 1
     var isStealth = false, importing = false, rendering = false
     var restoringWindows = true
-    var settings: NSPanel?, statusItem: NSStatusItem!, saveWork: DispatchWorkItem?
+    var settings: NSPanel?, statusItem: NSStatusItem!
+    nonisolated(unsafe) var saveWork: DispatchWorkItem?
     let support: URL
     private(set) var libraryLoaded = false
     private(set) var displayedBookID: String?
@@ -26,6 +30,7 @@ import UniformTypeIdentifiers
     let chapterCache = ChapterTextCache()
     let chapterLoader: @Sendable (Book, Int) throws -> String
     let bookImporter: @Sendable (URL, URL) throws -> (book: Book, text: String)
+    var accessibilityTrustedProvider: () -> Bool = { ArrowVisibilityShortcut.isAccessibilityTrusted }
     var errorHandler: ((Error) -> Void)?
     var terminationReply: ((Bool) -> Void)?
     var terminating = false
@@ -51,6 +56,9 @@ import UniformTypeIdentifiers
     var emptyStateView: NSView?
     var contentPanel: NSView!
     var topHairline: NSView?
+    var prevPageButton: NSButton?
+    var nextPageButton: NSButton?
+    var sidebarEmptyLabel: NSTextField?
     var settingsTab = 0
     var settingsSection = 0
     let normalDim = DimmingOverlay()
@@ -58,11 +66,32 @@ import UniformTypeIdentifiers
     let visibilityShortcut = ArrowVisibilityShortcut()
     var lastBackgroundSample: BackgroundSample?
     var sidebarWidth: NSLayoutConstraint?
+    var sidebarToggleLeading: NSLayoutConstraint?
     var hoverToolbar: HoverToolbar?
     var chapterPicker: ChapterPicker?
-    nonisolated(unsafe) var appearanceObserver: NSObjectProtocol?
+    nonisolated(unsafe) var appearanceObservation: NSKeyValueObservation?
     nonisolated(unsafe) private var typographyRenderWork: DispatchWorkItem?
     var dark: Bool { state.preferences.theme == "dark" || (state.preferences.theme == "system" && NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua) }
+
+    static func displayTitle(for book: Book) -> String {
+        let trimmed = book.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "未命名书籍" : trimmed
+    }
+
+    static func defaultSubtitle(for book: Book) -> String {
+        let author = book.author.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chaptersText = "\(book.chapters.count) 节"
+        return author.isEmpty ? chaptersText : "\(author)  ·  \(chaptersText)"
+    }
+
+    static func clampedChapter(_ chapter: Int, in book: Book) -> Int? {
+        guard !book.chapters.isEmpty else { return nil }
+        return max(0, min(chapter, book.chapters.count - 1))
+    }
+
+    func resolvedInitialStealthMode(defaults: UserDefaults = .standard) -> Bool {
+        book != nil && defaults.bool(forKey: "StealthMode")
+    }
 
     override convenience init() {
         self.init(support: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MudsReader"))
@@ -89,16 +118,16 @@ import UniformTypeIdentifiers
                 self?.lastBackgroundSample = nil
                 self?.miniSurface.applyBackgroundSample(nil)
                 self?.miniSurface.applyAdaptiveColor(nil)
+                self?.syncHoverToolbar()
             }
             self?.refreshContrastStatus()
         }
     }
 
     deinit {
+        saveWork?.cancel()
         typographyRenderWork?.cancel()
-        if let appearanceObserver {
-            DistributedNotificationCenter.default().removeObserver(appearanceObserver)
-        }
+        appearanceObservation?.invalidate()
     }
 
     func loadLibrary() throws {
@@ -156,18 +185,18 @@ import UniformTypeIdentifiers
         _ = loadLibraryWithRecovery()
         if !libraryLoaded { rejectPendingImports() }
         applyAppearance(); buildMenus(); buildWindow(); buildMini(); applyAppearance(); restoringWindows = false; refreshLibrary()
-        isStealth = UserDefaults.standard.bool(forKey: "StealthMode")
-        appearanceObserver = DistributedNotificationCenter.default().addObserver(forName: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in
+        isStealth = resolvedInitialStealthMode()
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.applyAppearance()
                 self.render(character: self.active.visibleCharacter())
                 self.refreshVisibleSettings(structureChanged: true)
             }
         }
-        if let book {
+        if let book, let chapter = Self.clampedChapter((state.positions[book.id] ?? ReadingPosition()).chapter, in: book) {
             let position = state.positions[book.id] ?? ReadingPosition()
-            openBook(book, chapter: min(position.chapter, book.chapters.count - 1), position: position, userInitiated: false)
+            openBook(book, chapter: chapter, position: position, userInitiated: false)
         }
         revealReader(highlight: true, userInitiated: false)
         if libraryLoaded {
@@ -188,10 +217,15 @@ import UniformTypeIdentifiers
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showReader(); return true }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if settings?.isVisible == true {
+            refreshVisibleSettings(structureChanged: settingsSection == 3)
+        }
+    }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard libraryLoaded else { return .terminateNow }
         guard !terminating else { return .terminateLater }
-        terminating = true; invalidateReadingIntent(); recordPosition(); saveWork?.cancel(); typographyRenderWork?.cancel()
+        terminating = true; invalidateReadingIntent(); recordPosition(); saveWork?.cancel(); saveWork = nil; typographyRenderWork?.cancel(); typographyRenderWork = nil
         Task { [self] in
             await importTask?.value
             while true {
@@ -207,11 +241,9 @@ import UniformTypeIdentifiers
     }
     func replyToTermination(_ accepted: Bool) { if let terminationReply { terminationReply(accepted) } else { NSApp.reply(toApplicationShouldTerminate: accepted) } }
     func applicationWillTerminate(_ notification: Notification) {
+        saveWork?.cancel(); saveWork = nil
         typographyRenderWork?.cancel(); typographyRenderWork = nil
-        if let appearanceObserver {
-            DistributedNotificationCenter.default().removeObserver(appearanceObserver)
-            self.appearanceObserver = nil
-        }
+        appearanceObservation?.invalidate(); appearanceObservation = nil
         visibilityShortcut.stop(); hoverToolbar?.stop(); chapterPicker?.close(); contrast.stop(); invalidateReadingIntent()
     }
     func windowWillClose(_ notification: Notification) {
@@ -233,7 +265,10 @@ import UniformTypeIdentifiers
         invalidateReadingIntent(); contrast.stop(); hoverToolbar?.stop(); miniSurface.interaction.setHoverTracking(false); chapterPicker?.close()
     }
     func applicationDidUnhide(_ notification: Notification) { syncContrast(); syncHoverToolbar() }
-    func windowDidResignKey(_ notification: Notification) { recordPosition(); persist() }
+    func windowDidResignKey(_ notification: Notification) {
+        miniSurface.interaction.cancelInteractiveResize()
+        recordPosition(); persist()
+    }
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
         importURLs(filenames.map { URL(fileURLWithPath: $0) }) { succeeded in sender.reply(toOpenOrPrint: succeeded ? .success : .failure) }
     }
@@ -242,10 +277,10 @@ import UniformTypeIdentifiers
     }
     func buildMenus() {
         let main = NSMenu()
-        let appMenu = NSMenu(); appMenu.addItem(makeItem("关于moread", #selector(about))); appMenu.addItem(.separator())
+        let appMenu = NSMenu(); appMenu.addItem(makeItem("关于 Mread", #selector(about))); appMenu.addItem(.separator())
         appMenu.addItem(makeItem("阅读设置…", #selector(showSettings), key: ",")); appMenu.addItem(.separator())
-        appMenu.addItem(NSMenuItem(title: "隐藏moread", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")); appMenu.addItem(.separator())
-        appMenu.addItem(NSMenuItem(title: "退出moread", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        appMenu.addItem(NSMenuItem(title: "隐藏 Mread", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")); appMenu.addItem(.separator())
+        appMenu.addItem(NSMenuItem(title: "退出 Mread", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         let appItem = NSMenuItem(); appItem.submenu = appMenu; main.addItem(appItem)
         let fileMenu = NSMenu(title: "文件"); fileMenu.addItem(makeItem("导入 EPUB…", #selector(importBook), key: "o")); fileMenu.addItem(makeItem("从 Apple Books 导入…", #selector(importFromBooks))); fileMenu.addItem(.separator()); fileMenu.addItem(makeItem("显示阅读器", #selector(showReader))); fileMenu.addItem(makeItem("关闭窗口", #selector(closeWindow), key: "w"))
         let file = NSMenuItem(); file.submenu = fileMenu; main.addItem(file)
@@ -264,59 +299,89 @@ import UniformTypeIdentifiers
         reading.addItem(makeItem("小窗更不透明", #selector(lessTransparent), key: String(UnicodeScalar(NSLeftArrowFunctionKey)!), modifiers: [.command, .option]))
         let read = NSMenuItem(); read.submenu = reading; main.addItem(read); NSApp.mainMenu = main
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "book.closed", accessibilityDescription: "moread")
+        statusItem.button?.image = NSImage(systemSymbolName: "book.closed", accessibilityDescription: "Mread")
         statusItem.button?.target = self; statusItem.button?.action = #selector(statusItemClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
     }
     @objc func statusItemClicked() {
         if let event = NSApp.currentEvent, event.type == .rightMouseUp, let button = statusItem.button {
-            NSMenu.popUpContextMenu(contextMenu(), with: event, for: button)
+            NSMenu.popUpContextMenu(contextMenu(includeQuit: true), with: event, for: button)
         } else { showReader() }
     }
-    func contextMenu() -> NSMenu {
-        let menu = NSMenu(); menu.addItem(makeItem("显示阅读器", #selector(showReader))); if contrast.status == .needsPermission { menu.addItem(makeItem("自动文字需要屏幕授权…", #selector(requestScreenPermission))) }; menu.addItem(makeItem("切换摸鱼模式 ⇧⌘M", #selector(toggleStealth))); menu.addItem(makeItem("阅读设置… ⌘,", #selector(showSettings))); menu.addItem(.separator()); menu.addItem(makeItem("上一章", #selector(previousChapter))); menu.addItem(makeItem("下一章", #selector(nextChapter))); menu.addItem(.separator()); menu.addItem(makeItem("隐藏窗口 Esc", #selector(hideReader))); return menu
+    func contextMenu(includeQuit: Bool = true) -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(makeItem("显示阅读器", #selector(showReader)))
+        if contrast.status == .needsPermission {
+            menu.addItem(makeItem("自动文字需要屏幕授权…", #selector(requestScreenPermission)))
+        }
+        menu.addItem(makeItem("切换摸鱼模式 ⇧⌘M", #selector(toggleStealth)))
+        menu.addItem(makeItem("阅读设置… ⌘,", #selector(showSettings)))
+        menu.addItem(.separator())
+        menu.addItem(makeItem("上一章", #selector(previousChapter)))
+        menu.addItem(makeItem("下一章", #selector(nextChapter)))
+        menu.addItem(.separator())
+        menu.addItem(makeItem("隐藏窗口 Esc", #selector(hideReader)))
+        if includeQuit {
+            menu.addItem(.separator())
+            menu.addItem(NSMenuItem(title: "退出 Mread", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        }
+        return menu
     }
     func button(_ symbol: String, _ label: String, _ action: Selector) -> NSButton {
         ReaderIconButton(symbol: symbol, label: label, target: self, action: action)
     }
     func buildWindow() {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1020, height: 740), styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
-        window.title = "moread"; window.titlebarAppearsTransparent = true; window.titleVisibility = .hidden
+        window.title = "Mread"; window.titlebarAppearsTransparent = true; window.titleVisibility = .hidden
         window.minSize = NSSize(width: 720, height: 460); window.isReleasedWhenClosed = false; window.delegate = self
         window.setFrameAutosaveName("MainReaderWindow"); if !window.setFrameUsingName("MainReaderWindow") { window.center() }
-        let root = NSView(); root.wantsLayer = true; root.layer?.backgroundColor = pageColor.cgColor; window.contentView = root
+        let root = NSView(); root.wantsLayer = true; root.layer?.backgroundColor = ReaderPalette.cgColor(MUTokens.AppKit.bg, dark: dark); window.contentView = root
         let sidebar = NSVisualEffectView(); sidebar.material = .sidebar; sidebar.blendingMode = .behindWindow; sidebar.state = .active
-        let content = NSView(); contentPanel = content; content.wantsLayer = true; content.layer?.backgroundColor = pageColor.cgColor
+        let content = NSView(); contentPanel = content; content.wantsLayer = true; content.layer?.backgroundColor = ReaderPalette.cgColor(MUTokens.AppKit.bg, dark: dark)
         for view in [sidebar, content] { view.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(view) }
         NSLayoutConstraint.activate([
             sidebar.widthAnchor.constraint(equalToConstant: 238), sidebar.topAnchor.constraint(equalTo: root.topAnchor), sidebar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             content.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor), content.trailingAnchor.constraint(equalTo: root.trailingAnchor), content.topAnchor.constraint(equalTo: root.topAnchor), content.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
-        sidebarWidth = sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: UserDefaults.standard.bool(forKey: "SidebarVisible") ? 0 : -238); sidebarWidth?.isActive = true
+        let sidebarVisible = UserDefaults.standard.bool(forKey: "SidebarVisible")
+        sidebarWidth = sidebar.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: sidebarVisible ? 0 : -238); sidebarWidth?.isActive = true
         sidebar.clipsToBounds = true
-        let brand = NSTextField(labelWithString: "moread"); brand.font = .systemFont(ofSize: 18, weight: .semibold); brand.textColor = MUTokens.AppKit.ink
+        let brand = NSTextField(labelWithString: "Mread"); brand.font = .systemFont(ofSize: 18, weight: .semibold); brand.textColor = MUTokens.AppKit.ink
         let local = NSTextField(labelWithString: "我的书架"); local.font = .systemFont(ofSize: 11, weight: .medium); local.textColor = MUTokens.AppKit.ink4
         bookPicker.target = self; bookPicker.action = #selector(selectBook); bookPicker.setAccessibilityLabel("我的书架")
-        search.placeholderString = "搜索章节或输入 #序号"; search.focusRingType = .none; search.delegate = self; search.setAccessibilityLabel("搜索章节")
-        let importButton = NSButton(title: "导入书籍", image: NSImage(systemSymbolName: "plus", accessibilityDescription: nil)!, target: self, action: #selector(importBook)); importButton.bezelStyle = .rounded
+        search.placeholderString = "搜索章节或输入 #序号"; search.delegate = self; search.setAccessibilityLabel("搜索章节")
+        let importButton = ReaderPillButton(title: "导入书籍", symbol: "plus", accessibilityLabel: "导入书籍 ⌘O", target: self, action: #selector(importBook))
         let tableScroll = NSScrollView(); tableScroll.documentView = table; tableScroll.hasVerticalScroller = true; tableScroll.autohidesScrollers = true; tableScroll.drawsBackground = false
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("chapter")); column.width = 207; table.addTableColumn(column); table.headerView = nil; table.backgroundColor = .clear; table.rowHeight = 34; table.style = .sourceList; table.delegate = self; table.dataSource = self; table.target = self; table.action = #selector(selectChapter); table.setAccessibilityLabel("章节目录")
-        for v in [brand, local, bookPicker, search, tableScroll, importButton] { v.translatesAutoresizingMaskIntoConstraints = false; sidebar.addSubview(v) }
+        let emptyFilter = NSTextField(labelWithString: "无匹配章节")
+        emptyFilter.font = .systemFont(ofSize: 12)
+        emptyFilter.textColor = MUTokens.AppKit.ink3
+        emptyFilter.alignment = .center
+        emptyFilter.isHidden = true
+        sidebarEmptyLabel = emptyFilter
+        for v in [brand, local, bookPicker, search, tableScroll, emptyFilter, importButton] { v.translatesAutoresizingMaskIntoConstraints = false; sidebar.addSubview(v) }
         NSLayoutConstraint.activate([
             brand.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: 52), brand.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 22),
             local.topAnchor.constraint(equalTo: brand.bottomAnchor, constant: 23), local.leadingAnchor.constraint(equalTo: brand.leadingAnchor),
             bookPicker.topAnchor.constraint(equalTo: local.bottomAnchor, constant: 8), bookPicker.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 16), bookPicker.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -16),
             search.topAnchor.constraint(equalTo: bookPicker.bottomAnchor, constant: 18), search.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 18), search.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -18),
             tableScroll.topAnchor.constraint(equalTo: search.bottomAnchor, constant: 14), tableScroll.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 8), tableScroll.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -8), tableScroll.bottomAnchor.constraint(equalTo: importButton.topAnchor, constant: -14),
+            emptyFilter.centerXAnchor.constraint(equalTo: tableScroll.centerXAnchor), emptyFilter.centerYAnchor.constraint(equalTo: tableScroll.centerYAnchor),
             importButton.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor, constant: -18), importButton.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor, constant: 18), importButton.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: -18)
         ])
-        titleLabel.font = .systemFont(ofSize: 15, weight: .medium); titleLabel.textColor = MUTokens.AppKit.ink
-        subtitleLabel.font = .systemFont(ofSize: 11.5); subtitleLabel.textColor = MUTokens.AppKit.ink3
+        titleLabel.font = .systemFont(ofSize: 15, weight: .medium); titleLabel.textColor = MUTokens.AppKit.ink; titleLabel.lineBreakMode = .byTruncatingTail; titleLabel.maximumNumberOfLines = 1; titleLabel.alignment = .center; titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        subtitleLabel.font = .systemFont(ofSize: 11.5); subtitleLabel.textColor = MUTokens.AppKit.ink3; subtitleLabel.lineBreakMode = .byTruncatingTail; subtitleLabel.maximumNumberOfLines = 1; subtitleLabel.alignment = .center; subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         chapterLabel.font = .systemFont(ofSize: 12, weight: .medium); chapterLabel.textColor = MUTokens.AppKit.ink3; chapterLabel.lineBreakMode = .byTruncatingTail
         progressLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular); progressLabel.textColor = MUTokens.AppKit.ink4
         table.activateSelection = { [weak self] in self?.selectChapter() }
+        table.onCancel = { [weak self] in
+            guard let self else { return }
+            self.window.makeFirstResponder(self.active.text)
+        }
         let sidebarToggle = button("sidebar.left", "书架与目录", #selector(toggleSidebar)), mode = button("rectangle.compress.vertical", "摸鱼模式 ⇧⌘M", #selector(toggleStealth)), settings = button("textformat.size", "阅读设置 ⌘,", #selector(showSettings)), prev = button("chevron.left", "上一页 ←", #selector(previousPage)), next = button("chevron.right", "下一页 →", #selector(nextPage))
-        let hairline = NSView(); hairline.wantsLayer = true; hairline.layer?.backgroundColor = ReaderPalette.edge(dark: dark).cgColor; topHairline = hairline
+        prevPageButton = prev
+        nextPageButton = next
+        let hairline = NSView(); hairline.wantsLayer = true; hairline.layer?.backgroundColor = ReaderPalette.cgColor(MUTokens.AppKit.edge, dark: dark); topHairline = hairline
 
         let emptyHost = NSHostingController(rootView: ReaderEmptyStateView(
             onImport: { [weak self] in self?.importBook() },
@@ -331,10 +396,20 @@ import UniformTypeIdentifiers
             v.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(v)
         }
+        let toggleLeading = sidebarToggle.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: sidebarVisible ? 20 : 78)
+        sidebarToggleLeading = toggleLeading
+        let titleCenter = titleLabel.centerXAnchor.constraint(equalTo: content.centerXAnchor)
+        titleCenter.priority = .defaultHigh
+        let subtitleCenter = subtitleLabel.centerXAnchor.constraint(equalTo: titleLabel.centerXAnchor)
+        subtitleCenter.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            sidebarToggle.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20), sidebarToggle.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            titleLabel.centerXAnchor.constraint(equalTo: content.centerXAnchor), titleLabel.topAnchor.constraint(equalTo: content.topAnchor, constant: 28), titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: settings.leadingAnchor, constant: -16),
-            subtitleLabel.centerXAnchor.constraint(equalTo: titleLabel.centerXAnchor), subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
+            toggleLeading, sidebarToggle.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
+            titleCenter, titleLabel.topAnchor.constraint(equalTo: content.topAnchor, constant: 28),
+            titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: sidebarToggle.trailingAnchor, constant: 16),
+            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: settings.leadingAnchor, constant: -16),
+            subtitleCenter, subtitleLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 6),
+            subtitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: content.leadingAnchor, constant: 52),
+            subtitleLabel.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -52),
             mode.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -32), mode.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
             settings.trailingAnchor.constraint(equalTo: mode.leadingAnchor, constant: -8), settings.centerYAnchor.constraint(equalTo: mode.centerYAnchor),
             hairline.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 52), hairline.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -52), hairline.topAnchor.constraint(equalTo: subtitleLabel.bottomAnchor, constant: 14), hairline.heightAnchor.constraint(equalToConstant: 1),
@@ -352,12 +427,14 @@ import UniformTypeIdentifiers
     }
     @objc func toggleSidebar() {
         let show = (sidebarWidth?.constant ?? -238) != 0
-        sidebarWidth?.constant = show ? 0 : -238; UserDefaults.standard.set(show, forKey: "SidebarVisible")
+        sidebarWidth?.constant = show ? 0 : -238
+        sidebarToggleLeading?.constant = show ? 20 : 78
+        UserDefaults.standard.set(show, forKey: "SidebarVisible")
         window.contentView?.layoutSubtreeIfNeeded()
     }
     func buildMini() {
         mini = StealthWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 150), styleMask: [.borderless], backing: .buffered, defer: false)
-        mini.title = "moread · 摸鱼"; mini.minSize = NSSize(width: 160, height: 64); mini.isReleasedWhenClosed = false; mini.delegate = self
+        mini.title = "Mread · 摸鱼"; mini.minSize = NSSize(width: 160, height: 64); mini.isReleasedWhenClosed = false; mini.delegate = self
         mini.hasShadow = false; mini.isOpaque = false; mini.backgroundColor = .clear
         mini.level = state.preferences.floating ? .floating : .normal
         mini.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -379,10 +456,9 @@ import UniformTypeIdentifiers
         surface.scroll.canNavigate = { [weak self] in self?.canNavigateReader ?? false }
         surface.text.turnPage = { [weak self] in self?.turnPage($0) }
         surface.text.hideReader = { [weak self] in self?.hideReader() }
-        surface.text.menu = contextMenu()
-        surface.didScroll = { [weak self, weak surface] in
+        surface.text.contextMenuProvider = { [weak self] in self?.contextMenu(includeQuit: self?.isStealth ?? false) }
+        surface.didScroll = { [weak self, weak surface] character in
             guard let self, !self.rendering, self.active === surface else { return }
-            let character = self.active.visibleCharacter()
             self.recordPosition(character: character)
             self.updateProgress(character: character)
             self.scheduleSave()
@@ -394,18 +470,23 @@ import UniformTypeIdentifiers
         else {
             bookPicker.isEnabled = true
             let menu = NSMenu(); menu.autoenablesItems = false
-            for book in state.books { let item = NSMenuItem(title: book.title, action: nil, keyEquivalent: ""); item.representedObject = book.id; menu.addItem(item) }
+            for book in state.books { let item = NSMenuItem(title: Self.displayTitle(for: book), action: nil, keyEquivalent: ""); item.representedObject = book.id; menu.addItem(item) }
             bookPicker.menu = menu
             if let item = menu.items.first(where: { ($0.representedObject as? String) == state.selectedBook }) { bookPicker.select(item) }
         }
         let hasBook = book != nil
         emptyStateView?.isHidden = hasBook
         normalSurface.isHidden = !hasBook
+        topHairline?.isHidden = !hasBook
+        prevPageButton?.isHidden = !hasBook
+        nextPageButton?.isHidden = !hasBook
+        chapterLabel.isHidden = !hasBook
+        progressLabel.isHidden = !hasBook
         if let book {
-            titleLabel.stringValue = book.title
-            subtitleLabel.stringValue = "\(book.author)  ·  \(book.chapters.count) 节"
+            titleLabel.stringValue = Self.displayTitle(for: book)
+            subtitleLabel.stringValue = Self.defaultSubtitle(for: book)
         } else {
-            titleLabel.stringValue = "moread"
+            titleLabel.stringValue = "Mread"
             subtitleLabel.stringValue = ""
             chapterLabel.stringValue = ""
             progressLabel.stringValue = ""
@@ -439,6 +520,7 @@ import UniformTypeIdentifiers
     func filterChapters() {
         filtered = book?.chapters.matchingChapterIndices(search.stringValue) ?? []
         table.reloadData(); selectCurrentRow()
+        sidebarEmptyLabel?.isHidden = book == nil || !filtered.isEmpty
     }
     func selectCurrentRow() {
         guard !filtered.isEmpty else { table.deselectAll(nil); return }
@@ -450,7 +532,11 @@ import UniformTypeIdentifiers
         guard let id = bookPicker.selectedItem?.representedObject as? String,
               let target = state.books.first(where: { $0.id == id }) else { return }
         let position = state.positions[target.id] ?? ReadingPosition()
-        openBook(target, chapter: position.chapter, position: position)
+        guard let chapter = Self.clampedChapter(position.chapter, in: target) else {
+            showError(ReaderError.invalid("章节不存在"))
+            return
+        }
+        openBook(target, chapter: chapter, position: position)
     }
     func commitChapter(book target: Book, chapter: Int, text: String, character: Int = 0, end: Bool = false, legacyCharacter: Int? = nil, legacyChapter: Int? = nil, migrated: Bool = false, save: Bool = true) {
         recordPosition()
@@ -462,7 +548,7 @@ import UniformTypeIdentifiers
         render(character: character); if end { active.goToEnd() }
         state.positions[target.id] = ReadingPosition(chapter: chapter, character: active.visibleCharacter(), legacyCharacter: legacyCharacter ?? state.positions[target.id]?.legacyCharacter, legacyChapter: legacyChapter ?? state.positions[target.id]?.legacyChapter)
         rendering = false; recordPosition(); updateProgress(); if save { persist() }
-        if migrated { subtitleLabel.stringValue = "正文排版已更新 · 已保留章节，从章首继续" }
+        subtitleLabel.stringValue = migrated ? "正文排版已更新 · 已保留章节，从章首继续" : Self.defaultSubtitle(for: target)
         if (isStealth ? mini : window)?.isVisible == true, !active.visuallyHidden, !NSApp.isHidden { (isStealth ? mini : window)?.makeFirstResponder(active.text) }
     }
     func openChapter(_ chapter: Int, character: Int = 0, end: Bool = false) {
@@ -476,13 +562,25 @@ import UniformTypeIdentifiers
             let minHeight = max(64, ceil(p.stealthFontSize * 2.1 * p.stealthLineHeight + 14 + p.stealthParagraphSpacing))
             mini.minSize = NSSize(width: 160, height: minHeight)
             if mini.frame.height < minHeight {
-                var frame = mini.frame; frame.origin.y -= minHeight - frame.height; frame.size.height = minHeight; mini.setFrame(frame, display: true)
+                var frame = mini.frame
+                frame.origin.y -= minHeight - frame.height
+                frame.size.height = minHeight
+                if let visible = mini.screen?.visibleFrame {
+                    if frame.minY < visible.minY {
+                        frame.origin.y = visible.minY
+                    }
+                    if frame.maxY > visible.maxY {
+                        frame.origin.y = max(visible.minY, visible.maxY - frame.size.height)
+                    }
+                }
+                mini.setFrame(frame, display: true)
             }
         }
         active.display(currentText, fontSize: isStealth ? p.stealthFontSize : p.fontSize, brightness: p.brightness, stealth: isStealth, character: character, dark: dark, fontName: isStealth ? p.stealthFontName : p.fontName, lineHeight: isStealth ? p.stealthLineHeight : p.lineHeight, paragraphSpacing: isStealth ? p.stealthParagraphSpacing : p.paragraphSpacing, margin: p.margin, mode: p.readingMode, backgroundOpacity: p.opacity, textOpacity: p.textOpacity, adaptiveText: p.adaptiveText)
-        contentPanel?.layer?.backgroundColor = pageColor.cgColor
-        window?.contentView?.layer?.backgroundColor = pageColor.cgColor
-        topHairline?.layer?.backgroundColor = ReaderPalette.edge(dark: dark).cgColor
+        let bgCGColor = ReaderPalette.cgColor(MUTokens.AppKit.bg, dark: dark)
+        contentPanel?.layer?.backgroundColor = bgCGColor
+        window?.contentView?.layer?.backgroundColor = bgCGColor
+        topHairline?.layer?.backgroundColor = ReaderPalette.cgColor(MUTokens.AppKit.edge, dark: dark)
         mini.alphaValue = 1; mini.level = p.floating ? .floating : .normal
         normalDim.brightness = p.brightness
         applyContrast(); syncContrast(); syncHoverToolbar(); updateProgress()
@@ -502,10 +600,20 @@ import UniformTypeIdentifiers
     func syncHoverToolbar() {
         guard mini != nil else { return }
         miniSurface.interaction.setHoverTracking(isStealth && mini.isVisible && !NSApp.isHidden)
-        hoverToolbar?.update(enabled: isStealth && mini.isVisible && !miniSurface.visuallyHidden && !NSApp.isHidden, pinned: state.preferences.floating, tint: miniSurface.foregroundColor, fontSize: state.preferences.stealthFontSize)
+        hoverToolbar?.update(
+            enabled: isStealth && mini.isVisible && !miniSurface.visuallyHidden && !NSApp.isHidden,
+            pinned: state.preferences.floating,
+            tint: miniSurface.foregroundColor,
+            fontSize: state.preferences.stealthFontSize,
+            showBackdrop: !state.preferences.adaptiveText
+        )
     }
     @objc func showChapterPicker() {
-        guard let book, let screen = mini.screen else { return }
+        guard let book else { return }
+        if !mini.isVisible || miniSurface.visuallyHidden {
+            revealReader(highlight: false)
+        }
+        guard let screen = mini.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
         if chapterPicker == nil { chapterPicker = ChapterPicker() }
         let presentedBookID = book.id
         chapterPicker?.onSelect = { [weak self] index in
@@ -526,7 +634,7 @@ import UniformTypeIdentifiers
         miniSurface.applyBackgroundSample(sample); syncHoverToolbar(); refreshContrastStatus()
     }
     func refreshContrastStatus() {
-        statusItem?.button?.toolTip = contrast.status == .needsPermission ? "moread：自动文字需要屏幕读取权限" : "moread · 点击显示，右键打开菜单"
+        statusItem?.button?.toolTip = contrast.status == .needsPermission ? "Mread：自动文字需要屏幕读取权限" : "Mread · 点击显示，右键打开菜单"
         if settingsModel.contrastStatus != contrast.status {
             settingsModel.contrastStatus = contrast.status
             if settings?.isVisible == true && settingsSection == 2 {
@@ -535,11 +643,19 @@ import UniformTypeIdentifiers
         }
     }
     @objc func requestScreenPermission() { contrast.requestPermission(); syncContrast() }
+    @objc func requestAccessibilityPermission() {
+        let promptKey = "AXTrustedCheckOptionPrompt" as CFString
+        let trusted = AXIsProcessTrustedWithOptions([promptKey: true] as CFDictionary)
+        if !trusted, let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+        refreshVisibleSettings(structureChanged: true)
+    }
     func setAdaptiveText(_ enabled: Bool) {
         guard state.preferences.adaptiveText != enabled else { return }
         state.preferences.adaptiveText = enabled
         if !enabled { lastBackgroundSample = nil; miniSurface.applyBackgroundSample(nil); miniSurface.applyAdaptiveColor(nil) }
-        syncContrast(); refreshVisibleSettings(); persist()
+        syncContrast(); syncHoverToolbar(); refreshVisibleSettings(structureChanged: true); persist()
     }
     @objc func toggleAdaptive(_ sender: NSButton) { setAdaptiveText(sender.state == .on) }
     @objc func toggleVisualHidden() {
@@ -594,7 +710,7 @@ import UniformTypeIdentifiers
         render(character: character); refreshVisibleSettings(); scheduleSave()
     }
     func scheduleSave() { saveWork?.cancel(); let work = DispatchWorkItem { [weak self] in self?.persist() }; saveWork = work; DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work) }
-    func persist() { saveWork?.cancel(); guard libraryLoaded else { return }; persistence.submit(state) }
+    func persist() { saveWork?.cancel(); saveWork = nil; guard libraryLoaded else { return }; persistence.submit(state) }
     func turnPage(_ direction: Int) {
         guard canNavigateReader, let book = requestedChapter?.book ?? book else { return }
         if requestedChapter != nil || active.page(direction) {
@@ -612,20 +728,34 @@ import UniformTypeIdentifiers
         guard target.chapters.indices.contains(chapter) else { return }
         openBook(target, chapter: chapter)
     }
-    @objc func focusSearch() { if isStealth { showChapterPicker(); return }; if sidebarWidth?.constant != 0 { toggleSidebar() }; window.makeFirstResponder(search) }
+    @objc func focusSearch() {
+        if !canNavigateReader {
+            guard book != nil else { return }
+            revealReader(highlight: false)
+        }
+        if isStealth { showChapterPicker(); return }
+        if sidebarWidth?.constant != 0 { toggleSidebar() }
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(search)
+    }
     @objc func toggleStealth() {
         guard book != nil else { importBook(); return }
         invalidateReadingIntent(); recordPosition(); let character = state.positions[book!.id]?.character ?? 0
         chapterPicker?.close(); miniSurface.setVisualHidden(false); isStealth.toggle(); UserDefaults.standard.set(isStealth, forKey: "StealthMode"); rendering = true; render(character: character); rendering = false
         if isStealth { window.orderOut(nil); mini.makeKeyAndOrderFront(nil); mini.makeFirstResponder(miniSurface.text) }
         else { mini.orderOut(nil); window.makeKeyAndOrderFront(nil); window.makeFirstResponder(normalSurface.text) }
-        updateProgress(); syncContrast(); syncHoverToolbar(); refreshVisibleSettings(); persist(); NSApp.activate(ignoringOtherApps: true)
+        if settings?.isVisible == true { settingsTab = isStealth ? 1 : 0 }
+        updateProgress(); syncContrast(); syncHoverToolbar(); refreshVisibleSettings(structureChanged: true); persist(); NSApp.activate(ignoringOtherApps: true)
     }
     @objc func hideReader() { invalidateReadingIntent(); visibilityShortcut.cancelPending(); active.locator.cancel(); hoverToolbar?.stop(); miniSurface.interaction.setHoverTracking(false); chapterPicker?.close(); contrast.stop(); recordPosition(); persist(); (isStealth ? mini : window)?.orderOut(nil); settings?.orderOut(nil) }
     @objc func closeWindow() { closeReaderWindow(NSApp.keyWindow) }
     func closeReaderWindow(_ keyWindow: NSWindow?) {
         if let settings, keyWindow === settings { settings.performClose(nil); return }
         if let chapterPicker, keyWindow === chapterPicker.panel { chapterPicker.close(); return }
+        if let keyWindow, keyWindow !== window, keyWindow !== mini {
+            keyWindow.performClose(nil)
+            return
+        }
         hideReader()
     }
     @objc func showReader() { revealReader(highlight: true) }
@@ -662,9 +792,10 @@ import UniformTypeIdentifiers
         default: appearance = nil
         }
         window?.appearance = appearance; mini?.appearance = appearance
-        contentPanel?.layer?.backgroundColor = pageColor.cgColor
-        window?.contentView?.layer?.backgroundColor = pageColor.cgColor
-        topHairline?.layer?.backgroundColor = ReaderPalette.edge(dark: dark).cgColor
+        let bgCGColor = ReaderPalette.cgColor(MUTokens.AppKit.bg, dark: dark)
+        contentPanel?.layer?.backgroundColor = bgCGColor
+        window?.contentView?.layer?.backgroundColor = bgCGColor
+        topHairline?.layer?.backgroundColor = ReaderPalette.cgColor(MUTokens.AppKit.edge, dark: dark)
     }
 
     // MARK: - MudsUI SwiftUI Settings Inspector
@@ -673,6 +804,7 @@ import UniformTypeIdentifiers
         settingsModel.onSectionChanged = { [weak self] section in
             guard let self, self.settingsSection != section else { return }
             self.settingsSection = section
+            self.settingsModel.sync(from: self)
             self.resizeSettingsPanelToFit()
         }
         settingsModel.onTabChanged = { [weak self] tab in
@@ -712,6 +844,9 @@ import UniformTypeIdentifiers
         settingsModel.onRequestScreenPermission = { [weak self] in
             self?.requestScreenPermission()
         }
+        settingsModel.onRequestAccessibilityPermission = { [weak self] in
+            self?.requestAccessibilityPermission()
+        }
         settingsModel.onClearTextPreset = { [weak self] in
             self?.clearTextPreset()
         }
@@ -722,8 +857,9 @@ import UniformTypeIdentifiers
 
     @objc func showSettings() {
         if settings == nil {
-            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: SettingsPanelView.panelWidth, height: 380), styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
-            panel.title = "moread"; panel.titlebarAppearsTransparent = true; panel.isReleasedWhenClosed = false; panel.level = .floating
+            let panel = DismissablePanel(contentRect: NSRect(x: 0, y: 0, width: SettingsPanelView.panelWidth, height: 380), styleMask: [.titled, .closable, .utilityWindow], backing: .buffered, defer: false)
+            panel.title = "Mread"; panel.titlebarAppearsTransparent = true; panel.isReleasedWhenClosed = false; panel.level = .floating
+            panel.onCancel = { [weak panel] in panel?.performClose(nil) }
             settings = panel; settingsTab = isStealth ? 1 : 0; rebuildSettings(); panel.center()
         } else if !(settings?.isVisible ?? false) {
             settingsTab = isStealth ? 1 : 0; rebuildSettings()
@@ -771,6 +907,7 @@ import UniformTypeIdentifiers
             active.locator.cancel()
         }
         settingsModel.sync(from: self)
+        refreshVisibleSettings(structureChanged: key == "ArrowVisibilityEnabled")
     }
 
     func setTheme(_ theme: String) {
@@ -785,7 +922,7 @@ import UniformTypeIdentifiers
         state.preferences.opacity = 0; state.preferences.textOpacity = 1; state.preferences.adaptiveText = true
         guard state.preferences != previous else { return }
         if isStealth { render(character: character) }
-        refreshVisibleSettings(); persist()
+        refreshVisibleSettings(structureChanged: true); persist()
     }
 
     @objc func sliderChanged(_ sender: NSSlider) {
@@ -834,9 +971,13 @@ import UniformTypeIdentifiers
     @objc func toggleFloating(_ sender: NSButton) { setFloating(sender.state == .on) }
 
     static func appVersionInfo(bundle: Bundle = .main) -> (shortVersion: String, buildVersion: String) {
-        let short = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "1.4.0"
-        let build = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+        appVersionInfo(infoDictionary: bundle.infoDictionary)
+    }
+
+    static func appVersionInfo(infoDictionary: [String: Any]?) -> (shortVersion: String, buildVersion: String) {
+        let short = (infoDictionary?["CFBundleShortVersionString"] as? String)
+            .flatMap { $0.isEmpty ? nil : $0 } ?? fallbackShortVersion
+        let build = (infoDictionary?["CFBundleVersion"] as? String)
             .flatMap { $0.isEmpty ? nil : $0 } ?? ""
         return (short, build)
     }
@@ -844,7 +985,7 @@ import UniformTypeIdentifiers
     @objc func about() {
         let info = Self.appVersionInfo()
         var options: [NSApplication.AboutPanelOptionKey: Any] = [
-            .applicationName: "moread",
+            .applicationName: "Mread",
             .applicationVersion: info.shortVersion,
             .credits: NSAttributedString(string: "原生本地阅读器\nEPUB · 无框小窗 · 离线阅读")
         ]

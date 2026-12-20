@@ -30,6 +30,7 @@ final class ReaderSettingsModel {
     var arrowVisibilityEnabled: Bool = true
     var doubleClickVisibilityEnabled: Bool = true
     var revealHighlightEnabled: Bool = true
+    var accessibilityTrusted: Bool = true
 
     var onSectionChanged: ((Int) -> Void)?
     var onTabChanged: ((Int) -> Void)?
@@ -42,6 +43,7 @@ final class ReaderSettingsModel {
     var onToggleFloating: ((Bool) -> Void)?
     var onToggleAdaptive: ((Bool) -> Void)?
     var onRequestScreenPermission: (() -> Void)?
+    var onRequestAccessibilityPermission: (() -> Void)?
     var onClearTextPreset: (() -> Void)?
     var onInteractionOptionChanged: ((String, Bool) -> Void)?
 
@@ -58,6 +60,22 @@ final class ReaderSettingsModel {
 
     var activeFontName: String {
         tab == 1 ? stealthFontName : fontName
+    }
+
+    var previewFontName: String {
+        isStealth ? stealthFontName : fontName
+    }
+
+    func previewIsDark(systemDark: Bool) -> Bool {
+        theme == "dark" || (theme == "system" && systemDark)
+    }
+
+    var previewTextAlpha: Double {
+        isStealth ? ContrastMath.textAlpha(brightness: brightness, opacity: textOpacity) : 1.0
+    }
+
+    var previewDimmingAlpha: Double {
+        isStealth ? 0.0 : (1.0 - ContrastMath.exposure(brightness))
     }
 
     func sync(from app: ReaderApp) {
@@ -89,6 +107,8 @@ final class ReaderSettingsModel {
         if doubleClickVisibilityEnabled != dbl { doubleClickVisibilityEnabled = dbl }
         let highlight = app.interactionOption("RevealHighlightEnabled")
         if revealHighlightEnabled != highlight { revealHighlightEnabled = highlight }
+        let axTrusted = app.accessibilityTrustedProvider()
+        if accessibilityTrusted != axTrusted { accessibilityTrusted = axTrusted }
     }
 }
 
@@ -96,6 +116,7 @@ struct SettingsPanelView: View {
     static let panelWidth: CGFloat = 356
 
     @Bindable var model: ReaderSettingsModel
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -117,7 +138,9 @@ struct SettingsPanelView: View {
                 .muText(.title)
                 .lineLimit(1)
             Spacer(minLength: 8)
-            themeQuickMenu
+            ThemeQuickMenu(theme: model.theme) { next in
+                model.onThemeChanged?(next)
+            }
             Button {
                 model.onToggleReadingMode?()
             } label: {
@@ -136,35 +159,6 @@ struct SettingsPanelView: View {
             .help("正常 / 摸鱼 ⇧⌘M")
             .accessibilityLabel("切换摸鱼模式")
         }
-    }
-
-    private var themeQuickMenu: some View {
-        let icon = model.theme == "system" ? "circle.lefthalf.filled" : (model.theme == "dark" ? "moon.fill" : "sun.max.fill")
-        return Menu {
-            ForEach([("system", "跟随系统", "circle.lefthalf.filled"), ("light", "亮色", "sun.max"), ("dark", "暗色", "moon")], id: \.0) { item in
-                Button {
-                    model.onThemeChanged?(item.0)
-                } label: {
-                    if model.theme == item.0 {
-                        Label(item.1, systemImage: "checkmark")
-                    } else {
-                        Label(item.1, systemImage: item.2)
-                    }
-                }
-            }
-        } label: {
-            Image(systemName: icon)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(DS.ink3)
-                .frame(width: 28, height: 28)
-                .contentShape(Circle())
-        }
-        .menuStyle(.button)
-        .buttonStyle(.muPlain)
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .help("外观主题")
-        .accessibilityLabel("外观主题")
     }
 
     private var sectionSwitcher: some View {
@@ -302,7 +296,12 @@ struct SettingsPanelView: View {
     // MARK: - Section 1: Appearance
 
     private var appearanceSection: some View {
-        MUCard(density: .compact) {
+        let previewDark = model.previewIsDark(systemDark: colorScheme == .dark)
+        let previewCanvas = Color(nsColor: ReaderPalette.canvas(dark: previewDark))
+        let previewInk = Color(nsColor: ReaderPalette.ink(dark: previewDark))
+        let shape = RoundedRectangle(cornerRadius: DS.radiusInput, style: .continuous)
+
+        return MUCard(density: .compact) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     Text("主题").muText(.secondary)
@@ -320,12 +319,20 @@ struct SettingsPanelView: View {
                     )
                 }
 
-                MUWell(padding: 14, radius: DS.radiusInput) {
+                ZStack {
+                    shape.fill(previewCanvas)
                     Text("山静日长，读一页书。")
                         .font(previewFont)
-                        .foregroundStyle(DS.ink.opacity(ContrastMath.exposure(model.brightness)))
+                        .foregroundStyle(previewInk.opacity(model.previewTextAlpha))
+                        .padding(14)
                         .frame(maxWidth: .infinity, alignment: .center)
+                    if model.previewDimmingAlpha > 0 {
+                        shape.fill(Color.black.opacity(model.previewDimmingAlpha))
+                            .allowsHitTesting(false)
+                    }
                 }
+                .overlay(shape.strokeBorder(DS.edge, lineWidth: 1))
+                .fixedSize(horizontal: false, vertical: true)
 
                 MUElasticSlider(
                     value: Binding(
@@ -344,7 +351,7 @@ struct SettingsPanelView: View {
     }
 
     private var previewFont: Font {
-        switch model.fontName {
+        switch model.previewFontName {
         case "serif": return .custom("Songti SC", size: 20)
         case "kai": return .custom("Kaiti SC", size: 20)
         case "mono": return .system(size: 18, weight: .regular, design: .monospaced)
@@ -393,8 +400,9 @@ struct SettingsPanelView: View {
                     Text("自动文字对比度").muText(.body)
                 }
                 .toggleStyle(MULiquidToggleStyle(compact: true))
+                .accessibilityValue(model.adaptiveText ? "已开启" : "已关闭")
 
-                MUWell(padding: 8, radius: DS.radiusCompact) {
+                if model.adaptiveText {
                     HStack(spacing: 8) {
                         contrastStatusPill
                         Spacer(minLength: 6)
@@ -417,6 +425,7 @@ struct SettingsPanelView: View {
                     Text("窗口置顶").muText(.body)
                 }
                 .toggleStyle(MULiquidToggleStyle(compact: true))
+                .accessibilityValue(model.floating ? "已开启" : "已关闭")
 
                 Button("纯文字预设") {
                     model.onClearTextPreset?()
@@ -458,6 +467,25 @@ struct SettingsPanelView: View {
                         }
                     }
                     .toggleStyle(MULiquidToggleStyle(compact: true))
+                    .accessibilityLabel("切换显隐 ←+→")
+                    .accessibilityValue(model.arrowVisibilityEnabled ? "已开启" : "已关闭")
+
+                    if model.arrowVisibilityEnabled {
+                        HStack(spacing: 8) {
+                            if model.accessibilityTrusted {
+                                MUStatusPill("跨应用已授权", tone: .ok)
+                            } else {
+                                MUStatusPill("跨应用需辅助功能权限", tone: .warning)
+                            }
+                            Spacer(minLength: 6)
+                            if !model.accessibilityTrusted {
+                                Button("授权…") {
+                                    model.onRequestAccessibilityPermission?()
+                                }
+                                .buttonStyle(MUButtonStyle(kind: .secondary, compact: true))
+                            }
+                        }
+                    }
 
                     Toggle(isOn: Binding(
                         get: { model.doubleClickVisibilityEnabled },
@@ -469,6 +497,7 @@ struct SettingsPanelView: View {
                         Text("双击小窗视觉隐藏").muText(.body)
                     }
                     .toggleStyle(MULiquidToggleStyle(compact: true))
+                    .accessibilityValue(model.doubleClickVisibilityEnabled ? "已开启" : "已关闭")
 
                     Toggle(isOn: Binding(
                         get: { model.revealHighlightEnabled },
@@ -480,6 +509,7 @@ struct SettingsPanelView: View {
                         Text("唤起高亮定位").muText(.body)
                     }
                     .toggleStyle(MULiquidToggleStyle(compact: true))
+                    .accessibilityValue(model.revealHighlightEnabled ? "已开启" : "已关闭")
                 }
             }
 
@@ -515,11 +545,54 @@ struct SettingsPanelView: View {
     }
 }
 
+private struct ThemeQuickMenu: View {
+    let theme: String
+    let onSelect: (String) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hover = false
+
+    private var icon: String {
+        theme == "system" ? "circle.lefthalf.filled" : (theme == "dark" ? "moon.fill" : "sun.max.fill")
+    }
+
+    var body: some View {
+        Menu {
+            ForEach([("system", "跟随系统", "circle.lefthalf.filled"), ("light", "亮色", "sun.max"), ("dark", "暗色", "moon")], id: \.0) { item in
+                Button {
+                    onSelect(item.0)
+                } label: {
+                    if theme == item.0 {
+                        Label(item.1, systemImage: "checkmark")
+                    } else {
+                        Label(item.1, systemImage: item.2)
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(hover ? DS.ink : DS.ink3)
+                .frame(width: 28, height: 28)
+                .background(hover ? DS.wash : Color.clear, in: Circle())
+                .contentShape(Circle())
+                .onHover { hover = $0 }
+                .animation(reduceMotion ? nil : DS.ease, value: hover)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.muPlain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("外观主题")
+        .accessibilityLabel("外观主题")
+    }
+}
+
 private struct FontSwatchTile: View {
     let title: String
     let sampleFont: Font
     let selected: Bool
     let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hover = false
 
     var body: some View {
@@ -545,8 +618,9 @@ private struct FontSwatchTile: View {
         }
         .buttonStyle(.muPlain)
         .onHover { hover = $0 }
-        .animation(DS.ease, value: hover)
-        .animation(DS.ease, value: selected)
+        .animation(reduceMotion ? nil : DS.ease, value: hover)
+        .animation(reduceMotion ? nil : DS.ease, value: selected)
         .accessibilityLabel("\(title)字体")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

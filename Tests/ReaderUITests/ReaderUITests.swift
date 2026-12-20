@@ -271,7 +271,9 @@ final class ReaderUITests: XCTestCase {
         XCTAssertFalse(HoverToolbarGeometry.contains(NSPoint(x:reader.maxX-3,y:reader.maxY+0.5),reader:reader,toolbar:toolbar))
         let textTop = reader.maxY - 12
         let tight = HoverToolbarGeometry.frame(reader:reader,screen:screen,fontSize:9,textTop:textTop)
-        let symbolBottom = tight.minY + 2 + 9*1.5*(1-0.58)/2
+        let d = HoverToolbarGeometry.diameter(fontSize: 9)
+        XCTAssertGreaterThanOrEqual(d, 22)
+        let symbolBottom = tight.minY + 2 + d * (1 - 0.58) / 2
         XCTAssertEqual(symbolBottom-textTop,2,accuracy:0.001)
         let secondary = NSRect(x:193,y:-982,width:1512,height:949)
         XCTAssertTrue(secondary.contains(HoverToolbarGeometry.frame(reader:NSRect(x:700,y:-400,width:213,height:79),screen:secondary)))
@@ -292,17 +294,24 @@ final class ReaderUITests: XCTestCase {
             toolbar.onContents = { actions.append("contents") }; toolbar.onSettings = { actions.append("settings") }; toolbar.onPin = { actions.append("pin") }
             for button in toolbar.buttons { XCTAssertTrue(button.sendAction(button.action,to:button.target)) }
             XCTAssertEqual(actions,["contents","settings","pin"])
-            toolbar.update(enabled:false,pinned:false,tint:.white)
+            toolbar.update(enabled:false,pinned:false,tint:.white,showBackdrop:true)
+            XCTAssertEqual(toolbar.buttons[1].toolTip,"阅读设置 ⌘,")
             XCTAssertEqual(toolbar.buttons[2].toolTip,"置顶"); XCTAssertFalse(toolbar.panel.isVisible); XCTAssertNil(toolbar.panel.parent)
+            XCTAssertTrue(toolbar.showsBackdrop)
             for fontSize: CGFloat in [8,9,20] {
                 toolbar.update(enabled:false,pinned:false,tint:.white,fontSize:fontSize)
+                let expected = HoverToolbarGeometry.diameter(fontSize: fontSize)
+                XCTAssertGreaterThanOrEqual(expected, 22)
                 for button in toolbar.buttons {
-                    XCTAssertEqual(button.frame.width,fontSize * 1.5)
-                    XCTAssertEqual(button.frame.height,fontSize * 1.5)
+                    XCTAssertEqual(button.frame.width,expected)
+                    XCTAssertEqual(button.frame.height,expected)
                     XCTAssertTrue(NSRect(origin:.zero,size:HoverToolbarGeometry.size(fontSize:fontSize)).contains(button.frame))
                 }
             }
+            toolbar.buttons[0].mouseEntered(with: NSEvent())
+            XCTAssertTrue(toolbar.buttons[0].hovering)
             toolbar.stop()
+            XCTAssertFalse(toolbar.buttons[0].hovering)
         }
     }
 
@@ -524,4 +533,136 @@ final class ReaderUITests: XCTestCase {
         XCTAssertEqual(Int((ink.blueComponent * 255).rounded()), 0xEF)
     }
 
+    @MainActor func testArrowVisibilityShortcutIgnoresModifiedArrowsLocalAndGlobal() {
+        let shortcut = ArrowVisibilityShortcut()
+        var toggles = 0
+        shortcut.toggle = { toggles += 1 }
+        shortcut.canNavigate = { false }
+
+        func keyEvent(_ type: NSEvent.EventType, _ code: UInt16, _ modifiers: NSEvent.ModifierFlags) -> NSEvent {
+            NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: code)!
+        }
+
+        // Local modified arrows (e.g. ⌥⌘← + ⌥⌘→, ⇧← + ⇧→) must never fire the chord and must pass through.
+        for mod: NSEvent.ModifierFlags in [[.option, .command], .shift, .control] {
+            XCTAssertNotNil(shortcut.handleLocalEvent(keyEvent(.keyDown, 123, mod)))
+            XCTAssertNotNil(shortcut.handleLocalEvent(keyEvent(.keyDown, 124, mod)))
+            XCTAssertNotNil(shortcut.handleLocalEvent(keyEvent(.keyUp, 123, mod)))
+            XCTAssertNotNil(shortcut.handleLocalEvent(keyEvent(.keyUp, 124, mod)))
+        }
+        XCTAssertEqual(toggles, 0)
+
+        // Bare local ←+→ triggers once and releases cleanly.
+        _ = shortcut.handleLocalEvent(keyEvent(.keyDown, 123, []))
+        XCTAssertNil(shortcut.handleLocalEvent(keyEvent(.keyDown, 124, [])))
+        XCTAssertEqual(toggles, 1)
+        XCTAssertNil(shortcut.handleLocalEvent(keyEvent(.keyUp, 123, [])))
+        XCTAssertNil(shortcut.handleLocalEvent(keyEvent(.keyUp, 124, [])))
+
+        // Global modified arrows must never trigger.
+        for mod: NSEvent.ModifierFlags in [[.command], [.shift], [.option], [.control]] {
+            shortcut.handleGlobalKey(keyCode: 123, isDown: true, modifiers: mod, ignoreActiveCheck: true)
+            shortcut.handleGlobalKey(keyCode: 124, isDown: true, modifiers: mod, ignoreActiveCheck: true)
+            shortcut.handleGlobalKey(keyCode: 123, isDown: false, modifiers: mod, ignoreActiveCheck: true)
+            shortcut.handleGlobalKey(keyCode: 124, isDown: false, modifiers: mod, ignoreActiveCheck: true)
+        }
+        XCTAssertEqual(toggles, 1)
+
+        // Bare global ←+→ triggers cleanly.
+        shortcut.handleGlobalKey(keyCode: 123, isDown: true, modifiers: [], ignoreActiveCheck: true)
+        shortcut.handleGlobalKey(keyCode: 124, isDown: true, modifiers: [], ignoreActiveCheck: true)
+        XCTAssertEqual(toggles, 2)
+    }
+
+    func testScrollingZeroGlyphsAndTinyHeightPaginationNeverCrashOrDropText() {
+        _ = NSApplication.shared
+        // 0-glyph / empty scrolling safety.
+        let scrollView = ReaderSurface(frame: NSRect(x: 0, y: 0, width: 320, height: 120))
+        scrollView.display("", fontSize: 16, brightness: 1, stealth: false, character: 0, dark: true, fontName: "system", lineHeight: 1.3, paragraphSpacing: 4, margin: 48, mode: .scrolling)
+        XCTAssertEqual(scrollView.visibleCharacter(), 0)
+        scrollView.restore(10)
+        XCTAssertEqual(scrollView.visibleCharacter(), 0)
+
+        // Tiny height smaller than a single line must never drop text or split composed sequences.
+        let tiny = ReaderSurface(frame: NSRect(x: 0, y: 0, width: 120, height: 10))
+        let content = "甲👨‍👩‍👧‍👦e\u{301}乙丙"
+        tiny.display(content, fontSize: 20, brightness: 1, stealth: true, character: 0, dark: true, fontName: "system", lineHeight: 1.5, paragraphSpacing: 4, margin: 48, mode: .paged)
+        XCTAssertFalse(tiny.pageRanges.isEmpty)
+        var end = 0
+        var collected = ""
+        let ns = content as NSString
+        for range in tiny.pageRanges {
+            XCTAssertEqual(range.location, end)
+            XCTAssertGreaterThan(range.length, 0)
+            collected += ns.substring(with: range)
+            end = NSMaxRange(range)
+        }
+        XCTAssertEqual(end, ns.length)
+        XCTAssertEqual(collected, content)
+    }
+
+    func testMarginSliderVisiblyAdjustsInsetAtDefaultAndWideDesktopWidths() {
+        for width: CGFloat in [900, 1020, 1440] {
+            let narrow = ReaderSurface.horizontalInset(forWidth: width, stealth: false, margin: 16)
+            let mid = ReaderSurface.horizontalInset(forWidth: width, stealth: false, margin: 48)
+            let wide = ReaderSurface.horizontalInset(forWidth: width, stealth: false, margin: 90)
+            XCTAssertLessThan(narrow, mid, "Margin slider must visibly widen text column below default at width \(width)")
+            XCTAssertLessThan(mid, wide, "Margin slider must visibly increase breathing room above default at width \(width)")
+        }
+        XCTAssertEqual(ReaderSurface.horizontalInset(forWidth: 680, stealth: false, margin: 60), 60)
+        let defaultWideLineWidth = 1440 - ReaderSurface.horizontalInset(forWidth: 1440, stealth: false, margin: 48) * 2
+        XCTAssertEqual(defaultWideLineWidth, ReaderSurface.maxReadingMeasure, accuracy: 0.5)
+    }
+
+    func testStealthInteractionVoiceOverPassthroughAndInterruptedResizeReset() {
+        _ = NSApplication.shared
+        let window = StealthWindow(contentRect: NSRect(x: 100, y: 100, width: 320, height: 140), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let surface = ReaderSurface(frame: NSRect(x: 0, y: 0, width: 320, height: 140))
+        window.contentView = surface
+        let content = String(repeating: "无障碍透传与中断缩放测试文本。\n\n", count: 30)
+        surface.display(content, fontSize: 11, brightness: 1, stealth: true, character: 0, dark: true, fontName: "system", lineHeight: 1.15, paragraphSpacing: 0, margin: 48)
+
+        XCTAssertFalse(surface.interaction.isAccessibilityElement(), "Visible interaction overlay must not hide reading text from VoiceOver")
+        surface.setVisualHidden(true)
+        XCTAssertTrue(surface.interaction.isAccessibilityElement(), "Concealed overlay must expose VoiceOver restore button")
+        surface.setVisualHidden(false)
+        XCTAssertFalse(surface.interaction.isAccessibilityElement())
+
+        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 318, y: 70), modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        surface.interaction.mouseDown(with: down)
+        XCTAssertTrue(surface.interactiveReflow)
+        surface.interaction.cancelInteractiveResize()
+        XCTAssertFalse(surface.interactiveReflow)
+    }
+
+    func testWindowLocatorRespectsReduceMotion() {
+        _ = NSApplication.shared
+        let locator = WindowLocator(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        locator.reduceMotion = { true }
+        locator.pulse()
+        XCTAssertFalse(locator.isHidden)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.9))
+        XCTAssertTrue(locator.isHidden)
+    }
+
+    @MainActor func testBackgroundContrastPausesTimerOnMissingPermissionAndScreenSleep() async {
+        _ = NSApplication.shared
+        let window = StealthWindow(contentRect: NSRect(x: 100, y: 100, width: 220, height: 100), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.orderFront(nil)
+
+        let contrast = BackgroundContrast()
+        contrast.preflightScreenCapture = { false }
+        contrast.update(window: window, enabled: true)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(contrast.status, .needsPermission)
+        XCTAssertFalse(contrast.isTimerRunning, "0.35s timer must pause when screen permission is missing")
+
+        contrast.setScreenAsleepForTesting(true)
+        XCTAssertFalse(contrast.isTimerRunning)
+        contrast.stop()
+    }
 }

@@ -298,4 +298,80 @@ final class ReaderRoundTwoWorkflowTests: XCTestCase {
         XCTAssertTrue(app.currentText.hasPrefix("Cached chapter 0"))
         try await finish(app)
     }
+
+    @MainActor func testImportRollbackRaceDoesNotPersistDeletedBookWhenConcurrentPersistOccurs() async throws {
+        let support = root.appendingPathComponent("race-rollback-support")
+        let sourceBook = try makeBook("RaceSource")
+        let sourceDir = URL(fileURLWithPath: sourceBook.directory)
+        let began = expectation(description: "candidate flush began")
+        let writer = ControlledReaderIO(blocked: "books=1", started: began, failed: ["books=1"])
+        defer { writer.release.signal() }
+
+        let app = ReaderApp(
+            support: support,
+            bookImporter: { _, library in try EPUB.importBookWithOpeningText(from: sourceDir, library: library) },
+            libraryWriter: { state, url in
+                try writer.call("books=\(state.books.count)")
+                try state.save(to: url)
+            }
+        )
+        try prepare(app)
+        var errors: [Error] = [], replies: [Bool] = []
+        app.errorHandler = { errors.append($0) }
+
+        app.importURLs([sourceDir]) { replies.append($0) }
+        await fulfillment(of: [began], timeout: 2)
+
+        // Concurrent user edit while candidate flush is in flight must not capture the uncommitted book.
+        XCTAssertTrue(app.state.books.isEmpty, "state.books must not be mutated before candidate flush succeeds")
+        app.state.preferences.fontSize = 26
+        app.persist()
+
+        writer.release.signal()
+        await app.waitForImports()
+        try await app.persistence.flush(app.state).get()
+
+        XCTAssertEqual(replies, [false])
+        XCTAssertEqual(errors.count, 1)
+        XCTAssertTrue(app.state.books.isEmpty)
+        let booksDir = support.appendingPathComponent("Books")
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: booksDir.path)) ?? []
+        XCTAssertTrue(remaining.isEmpty, "Failed import must delete unpacked directory")
+        let onDisk = try LibraryState.load(from: app.stateURL)
+        XCTAssertTrue(onDisk.books.isEmpty, "Concurrent persist during rollback must never write deleted book to disk")
+        XCTAssertEqual(onDisk.preferences.fontSize, 26)
+        app.window.close(); app.mini.close()
+    }
+
+    @MainActor func testSelectBookClampsOutOfRangeChapterAndNormalizesHeaderSubtitles() async throws {
+        let app = ReaderApp(support: root.appendingPathComponent("clamp-support"))
+        try prepare(app)
+        let book = try makeBook("ClampBook", title: "   ", chapters: 3)
+        app.state.books = [book]
+        app.state.positions[book.id] = ReadingPosition(chapter: 99, character: 0)
+        app.refreshLibrary()
+
+        XCTAssertEqual(app.bookPicker.itemTitle(at: 0), "未命名书籍")
+        app.bookPicker.selectItem(at: 0)
+        app.selectBook()
+        await app.waitForChapterLoad()
+
+        XCTAssertEqual(app.currentChapter, 2)
+        XCTAssertEqual(app.titleLabel.stringValue, "未命名书籍")
+        XCTAssertEqual(app.subtitleLabel.stringValue, "3 节", "Empty author must omit leading separator dot")
+
+        // Negative chapter also clamps to 0.
+        XCTAssertEqual(ReaderApp.clampedChapter(-5, in: book), 0)
+
+        // Migration subtitle clears on subsequent normal chapter turn.
+        let legacy = try JSONDecoder().decode(ReadingPosition.self, from: Data(#"{"chapter":1,"character":120}"#.utf8))
+        app.openBook(book, chapter: 1, position: legacy)
+        await app.waitForChapterLoad()
+        XCTAssertTrue(app.subtitleLabel.stringValue.contains("从章首继续"))
+
+        app.openChapter(2)
+        await app.waitForChapterLoad()
+        XCTAssertEqual(app.subtitleLabel.stringValue, "3 节")
+        try await finish(app)
+    }
 }

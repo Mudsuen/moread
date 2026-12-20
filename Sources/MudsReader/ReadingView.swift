@@ -5,6 +5,8 @@ import ReaderCore
 final class ReadingTextView: NSTextView {
     var turnPage: ((Int) -> Void)?
     var hideReader: (() -> Void)?
+    var contextMenuProvider: (() -> NSMenu?)?
+
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         guard modifiers.isEmpty || (event.keyCode == 49 && modifiers == .shift) else { super.keyDown(with: event); return }
@@ -16,9 +18,17 @@ final class ReadingTextView: NSTextView {
         default: super.keyDown(with: event)
         }
     }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        contextMenuProvider?() ?? super.menu(for: event)
+    }
+
     override func rightMouseDown(with event: NSEvent) {
-        if let menu { NSMenu.popUpContextMenu(menu, with: event, for: self) }
-        else { super.rightMouseDown(with: event) }
+        if let menu = contextMenuProvider?() ?? menu {
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        } else {
+            super.rightMouseDown(with: event)
+        }
     }
 }
 
@@ -55,11 +65,16 @@ final class ReadingScrollView: NSScrollView {
 final class ReaderSurface: NSView {
     /// Editorial desktop line measure cap from MudsUI (`edReadingWidth = 720pt`).
     static let maxReadingMeasure: CGFloat = MUTokens.edReadingWidth
+    static let defaultMargin: CGFloat = 48
 
+    /// Applies the user's margin setting smoothly across narrow, default, and wide desktop
+    /// widths while centering around MudsUI's 720pt editorial measure at the 48pt default.
     static func horizontalInset(forWidth width: CGFloat, stealth: Bool, margin: Double) -> CGFloat {
         guard !stealth else { return 10 }
-        let base = min(CGFloat(margin), max(16, width * 0.16))
-        return max(base, (width - maxReadingMeasure) / 2)
+        let clampedMargin = min(max(CGFloat(margin), 16), 160)
+        let base = min(clampedMargin, max(16, width * 0.16))
+        let desiredMeasure = max(320, maxReadingMeasure - (clampedMargin - defaultMargin) * 2)
+        return max(base, (width - desiredMeasure) / 2)
     }
 
     let scroll = ReadingScrollView()
@@ -79,7 +94,7 @@ final class ReaderSurface: NSView {
     private var brightness = 1.0
     private var backgroundOpacity = 1.0
     private var panelLuminance = 0.0
-    var didScroll: (() -> Void)?
+    var didScroll: ((Int) -> Void)?
     nonisolated(unsafe) private var observer: NSObjectProtocol?
     private var lastSize = NSSize.zero
     private var changing = false
@@ -103,7 +118,7 @@ final class ReaderSurface: NSView {
     private(set) var visibleTextTopComputations = 0
 
     // Live-resize / interactive-reflow pagination coalescing.
-    private var interactiveReflow = false
+    private(set) var interactiveReflow = false
     private var fullPaginationPending = false
     private var pendingPaginationAnchor = 0
     nonisolated(unsafe) private var paginateWork: DispatchWorkItem?
@@ -119,7 +134,7 @@ final class ReaderSurface: NSView {
         text.autoresizingMask = [.width]; text.textContainer?.widthTracksTextView = true; text.textContainer?.lineFragmentPadding = 0
         scroll.documentView = text; addSubview(scroll); addSubview(interaction); addSubview(locator)
         interaction.isHidden = true
-        interaction.contextMenu = { [weak self] in self?.text.menu }
+        interaction.contextMenu = { [weak self] in self?.text.contextMenuProvider?() ?? self?.text.menu }
         interaction.turnPage = { [weak self] in self?.scroll.scrollWheel(with: $0) }
         interaction.focusText = { [weak self] in
             guard let self else { return }
@@ -133,9 +148,10 @@ final class ReaderSurface: NSView {
         observer = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main) { [weak self] _ in
             guard let self, !self.changing, self.mode == .scrolling else { return }
             self.invalidateVisibleTextTop()
-            self.anchor = self.visibleCharacter()
+            let current = self.visibleCharacter()
+            self.anchor = current
             self.applyUniformContrast()
-            self.didScroll?()
+            self.didScroll?(current)
         }
         setAccessibilityLabel("阅读正文"); text.setAccessibilityLabel("阅读正文")
     }
@@ -279,8 +295,8 @@ final class ReaderSurface: NSView {
             background = baseCanvas
         }
         let foreground = stealth ? resolvedStealthInk(prefersWhite: adaptiveWhite) : ReaderPalette.ink(dark: dark)
-        readingBackground = background.cgColor
-        layer?.backgroundColor = visuallyHidden ? NSColor.clear.cgColor : readingBackground
+        readingBackground = resolvedCGColor(background)
+        layer?.backgroundColor = visuallyHidden ? CGColor.clear : readingBackground
 
         if layoutInputs == inputs, character == visibleCharacter() {
             // Color and opacity do not change glyph geometry. Preserve pagination,
@@ -318,12 +334,15 @@ final class ReaderSurface: NSView {
         let attributed = NSMutableAttributedString(string: string, attributes: [.font: font, .foregroundColor: foreground, .paragraphStyle: paragraph])
         // Keep UTF-16 offsets stable while making paragraph spacing independent of blank lines.
         let empty = NSMutableParagraphStyle(); empty.minimumLineHeight = 1; empty.maximumLineHeight = 1
+        let emptyFont = NSFont.systemFont(ofSize: 1)
         let ns = string as NSString; var remaining = NSRange(location: 0, length: ns.length)
+        attributed.beginEditing()
         while remaining.length > 0 {
             let found = ns.range(of: "\n\n", range: remaining); if found.location == NSNotFound { break }
-            attributed.addAttributes([.font: NSFont.systemFont(ofSize: 1), .paragraphStyle: empty], range: NSRange(location: found.location + 1, length: 1))
+            attributed.addAttributes([.font: emptyFont, .paragraphStyle: empty], range: NSRange(location: found.location + 1, length: 1))
             let next = NSMaxRange(found); remaining = NSRange(location: next, length: ns.length - next)
         }
+        attributed.endEditing()
         source = attributed
         if mode == .scrolling { text.textStorage?.setAttributedString(source) }
         anchor = character; lastSize = .zero
@@ -339,8 +358,9 @@ final class ReaderSurface: NSView {
             showCurrentPage()
             return
         }
+        let nsSource = source.string as NSString
         let raw = min(max(0, character), source.length - 1)
-        let fixedStart = (source.string as NSString).rangeOfComposedCharacterSequence(at: raw).location
+        let fixedStart = nsSource.rangeOfComposedCharacterSequence(at: raw).location
         let sliceLength = min(source.length - fixedStart, 4096)
         let slice = NSRange(location: fixedStart, length: sliceLength)
         let size = NSSize(
@@ -355,9 +375,13 @@ final class ReaderSurface: NSView {
         layout.addTextContainer(container)
         layout.ensureLayout(for: container)
         let glyphs = layout.glyphRange(for: container)
-        let range = glyphs.length > 0
-            ? layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-            : NSRange(location: 0, length: min(1, sliceLength))
+        let range: NSRange
+        if glyphs.length > 0 {
+            range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+        } else {
+            let seq = nsSource.rangeOfComposedCharacterSequence(at: fixedStart)
+            range = NSRange(location: 0, length: max(1, min(sliceLength, seq.length)))
+        }
         pageRanges = [NSRange(location: fixedStart, length: max(1, NSMaxRange(range)))]
         pageIndex = 0
         showCurrentPage()
@@ -367,8 +391,9 @@ final class ReaderSurface: NSView {
         fullPaginationCount += 1
         pageRanges = []
         guard source.length > 0 else { return }
+        let nsSource = source.string as NSString
         let raw = min(max(0, character), source.length - 1)
-        let fixedStart = (source.string as NSString).rangeOfComposedCharacterSequence(at: raw).location
+        let fixedStart = nsSource.rangeOfComposedCharacterSequence(at: raw).location
         let size = NSSize(
             width: max(10, scroll.contentSize.width - text.textContainerInset.width * 2),
             height: max(1, scroll.contentSize.height - text.textContainerInset.height * 2)
@@ -376,17 +401,57 @@ final class ReaderSurface: NSView {
         // Make the current first character an explicit page boundary. Resizing never pulls
         // earlier text into the current page; prefix/suffix still cover the source exactly once.
         for part in [NSRange(location: 0, length: fixedStart), NSRange(location: fixedStart, length: source.length - fixedStart)] where part.length > 0 {
-            let storage = NSTextStorage(attributedString: source.attributedSubstring(from: part)), layout = NSLayoutManager()
+            var storage = NSTextStorage(attributedString: source.attributedSubstring(from: part))
+            var layout = NSLayoutManager()
             storage.addLayoutManager(layout)
+            var layoutOrigin = 0
             var end = 0
+            var containerCannotFitLine = false
             while end < part.length {
-                let container = NSTextContainer(containerSize: size); container.lineFragmentPadding = 0; layout.addTextContainer(container)
-                layout.ensureLayout(for: container)
-                let glyphs = layout.glyphRange(for: container)
-                guard glyphs.length > 0 else { break }
-                let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
-                guard NSMaxRange(range) > end else { break }
-                pageRanges.append(NSRange(location: part.location + end, length: NSMaxRange(range) - end)); end = NSMaxRange(range)
+                if !containerCannotFitLine {
+                    let container = NSTextContainer(containerSize: size)
+                    container.lineFragmentPadding = 0
+                    layout.addTextContainer(container)
+                    layout.ensureLayout(for: container)
+                    let glyphs = layout.glyphRange(for: container)
+                    if glyphs.length > 0 {
+                        let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+                        let nextEnd = layoutOrigin + NSMaxRange(range)
+                        if nextEnd > end {
+                            pageRanges.append(NSRange(location: part.location + end, length: nextEnd - end))
+                            end = nextEnd
+                            continue
+                        }
+                    }
+                }
+                // Container could not lay out even a single glyph at this position: always make
+                // forward progress by at least one composed character sequence so text is never dropped.
+                let seq = nsSource.rangeOfComposedCharacterSequence(at: part.location + end)
+                let nextEnd = min(part.length, max(end + 1, NSMaxRange(seq) - part.location))
+                pageRanges.append(NSRange(location: part.location + end, length: nextEnd - end))
+                end = nextEnd
+                if end < part.length && !containerCannotFitLine {
+                    let remaining = NSRange(location: part.location + end, length: part.length - end)
+                    storage = NSTextStorage(attributedString: source.attributedSubstring(from: remaining))
+                    layout = NSLayoutManager()
+                    storage.addLayoutManager(layout)
+                    layoutOrigin = end
+                    let probe = NSTextContainer(containerSize: size)
+                    probe.lineFragmentPadding = 0
+                    layout.addTextContainer(probe)
+                    layout.ensureLayout(for: probe)
+                    let probeGlyphs = layout.glyphRange(for: probe)
+                    if probeGlyphs.length > 0 {
+                        let range = layout.characterRange(forGlyphRange: probeGlyphs, actualGlyphRange: nil)
+                        let probeNext = layoutOrigin + NSMaxRange(range)
+                        if probeNext > end {
+                            pageRanges.append(NSRange(location: part.location + end, length: probeNext - end))
+                            end = probeNext
+                            continue
+                        }
+                    }
+                    containerCannotFitLine = true
+                }
             }
         }
     }
@@ -445,7 +510,8 @@ final class ReaderSurface: NSView {
     func setVisualHidden(_ hidden: Bool) {
         visuallyHidden = hidden
         scroll.alphaValue = hidden ? 0 : 1
-        layer?.backgroundColor = hidden ? NSColor.clear.cgColor : readingBackground
+        text.setAccessibilityElement(!hidden)
+        layer?.backgroundColor = hidden ? CGColor.clear : readingBackground
         interaction.visuallyHidden = hidden
         if hidden { locator.cancel() }
     }
@@ -478,9 +544,12 @@ final class ReaderSurface: NSView {
     func visibleCharacter() -> Int {
         if mode == .paged { return displayedRange.location }
         guard let layout = text.layoutManager, let container = text.textContainer, !text.string.isEmpty else { return 0 }
+        layout.ensureLayout(for: container)
+        let glyphCount = layout.numberOfGlyphs
+        guard glyphCount > 0 else { return 0 }
         let point = NSPoint(x: 0, y: max(0, scroll.contentView.bounds.minY - text.textContainerInset.height))
-        let glyph = layout.glyphIndex(for: point, in: container)
-        return min((text.string as NSString).length - 1, layout.characterIndexForGlyph(at: glyph))
+        let glyph = min(glyphCount - 1, layout.glyphIndex(for: point, in: container))
+        return max(0, min((text.string as NSString).length - 1, layout.characterIndexForGlyph(at: glyph)))
     }
 
     func restore(_ character: Int) {
@@ -488,9 +557,20 @@ final class ReaderSurface: NSView {
         if mode == .paged { showPage(containing: character); return }
         guard let layout = text.layoutManager, let container = text.textContainer, !text.string.isEmpty else { return }
         let wasChanging = changing; changing = true
-        let index = max(0, min(character, (text.string as NSString).length - 1)); layout.ensureLayout(for: container)
-        let rect = layout.lineFragmentRect(forGlyphAt: layout.glyphIndexForCharacter(at: index), effectiveRange: nil)
-        let y = max(0, min(rect.minY + text.textContainerInset.height, text.frame.height - scroll.contentSize.height))
+        let index = max(0, min(character, (text.string as NSString).length - 1))
+        layout.ensureLayout(for: container)
+        let glyphCount = layout.numberOfGlyphs
+        guard glyphCount > 0 else {
+            scroll.contentView.scroll(to: .zero)
+            scroll.reflectScrolledClipView(scroll.contentView)
+            anchor = index
+            changing = wasChanging
+            invalidateVisibleTextTop()
+            return
+        }
+        let glyph = min(glyphCount - 1, layout.glyphIndexForCharacter(at: index))
+        let rect = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+        let y = max(0, min(rect.minY + text.textContainerInset.height, max(0, text.frame.height - scroll.contentSize.height)))
         scroll.contentView.scroll(to: NSPoint(x: 0, y: index == 0 ? 0 : y)); scroll.reflectScrolledClipView(scroll.contentView)
         anchor = index; changing = wasChanging
         invalidateVisibleTextTop()
@@ -502,21 +582,21 @@ final class ReaderSurface: NSView {
         if mode == .paged {
             let next = pageIndex + direction
             guard pageRanges.indices.contains(next) else { return true }
-            pageIndex = next; showCurrentPage(); didScroll?(); return false
+            pageIndex = next; showCurrentPage(); didScroll?(anchor); return false
         }
         let y = scroll.contentView.bounds.minY, maxY = max(0, text.frame.height - scroll.contentSize.height)
         if direction > 0 && y >= maxY - 1 { return true }
         if direction < 0 && y <= 1 { return true }
         let next = min(maxY, max(0, y + CGFloat(direction) * scroll.contentSize.height))
         scroll.contentView.scroll(to: NSPoint(x: 0, y: next)); scroll.reflectScrolledClipView(scroll.contentView)
-        anchor = visibleCharacter(); invalidateVisibleTextTop(); didScroll?(); return false
+        let current = visibleCharacter(); anchor = current; invalidateVisibleTextTop(); didScroll?(current); return false
     }
 
     func goToEnd() {
         flushPendingPagination()
-        if mode == .paged { pageIndex = max(0, pageRanges.count - 1); showCurrentPage(); didScroll?(); return }
+        if mode == .paged { pageIndex = max(0, pageRanges.count - 1); showCurrentPage(); didScroll?(anchor); return }
         scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, text.frame.height - scroll.contentSize.height)))
-        scroll.reflectScrolledClipView(scroll.contentView); anchor = visibleCharacter(); invalidateVisibleTextTop(); didScroll?()
+        scroll.reflectScrolledClipView(scroll.contentView); let current = visibleCharacter(); anchor = current; invalidateVisibleTextTop(); didScroll?(current)
     }
 }
 

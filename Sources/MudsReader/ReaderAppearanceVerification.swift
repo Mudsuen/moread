@@ -21,7 +21,7 @@ enum ReaderAppearanceVerification {
         app.setActivationPolicy(.accessory)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 180),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "moread · Appearance verification"
+        window.title = "Mread · Appearance verification"
         window.isReleasedWhenClosed = false
         defer { window.close() }
         for mode in [ReadingMode.paged, .scrolling] {

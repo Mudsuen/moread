@@ -1,4 +1,5 @@
 import AppKit
+import ApplicationServices
 
 struct ArrowChord {
     private var latched = false
@@ -11,6 +12,10 @@ struct ArrowChord {
 }
 
 @MainActor final class ArrowVisibilityShortcut {
+    static let chordDisallowedModifiers: NSEvent.ModifierFlags = [.command, .control, .option, .shift]
+
+    static var isAccessibilityTrusted: Bool { AXIsProcessTrusted() }
+
     var toggle: (() -> Void)?
     var canNavigate: () -> Bool = { true }
     var isEnabled: () -> Bool = { true }
@@ -44,37 +49,22 @@ struct ArrowChord {
         guard isEnabled() else { return }
 
         localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
-            guard let self, self.isEnabled(), !self.forwarding, event.keyCode == 123 || event.keyCode == 124 else {
-                return event
-            }
-            if event.keyCode == 123 {
-                self.localLeft = event.type == .keyDown
-            } else {
-                self.localRight = event.type == .keyDown
-            }
-            self.check(left: self.localLeft, right: self.localRight)
-            if self.suppressArrows { return nil }
-            guard self.canNavigate() else { return event }
-            guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
-            if event.type == .keyUp {
-                self.flush()
-                return event
-            }
-            if event.isARepeat { return event }
-            self.flush()
-            self.pending = event
-            let work = DispatchWorkItem { [weak self] in self?.flush() }
-            self.delivery = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
-            return nil
+            self?.handleLocalEvent(event) ?? event
         }
 
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard event.keyCode == 123 || event.keyCode == 124 else { return }
             let keyCode = event.keyCode
             let isDown = event.type == .keyDown
-            Task { @MainActor [weak self] in
-                self?.handleGlobalKey(keyCode: keyCode, isDown: isDown)
+            let modifiers = event.modifierFlags
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleGlobalKey(keyCode: keyCode, isDown: isDown, modifiers: modifiers)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.handleGlobalKey(keyCode: keyCode, isDown: isDown, modifiers: modifiers)
+                }
             }
         }
 
@@ -95,18 +85,60 @@ struct ArrowChord {
         }
     }
 
-    func handleGlobalKey(keyCode: UInt16, isDown: Bool) {
-        guard isEnabled(), !NSApp.isActive else { return }
+    func handleLocalEvent(_ event: NSEvent) -> NSEvent? {
+        guard isEnabled(), !forwarding, event.keyCode == 123 || event.keyCode == 124 else {
+            return event
+        }
+        let isDown = event.type == .keyDown
+        let hasModifiers = !event.modifierFlags.intersection(Self.chordDisallowedModifiers).isEmpty
+
+        if isDown && hasModifiers {
+            // Never count modified arrow shortcuts (e.g. ⌥⌘←, ⇧→) toward the bare ←+→ chord.
+            if event.keyCode == 123 { localLeft = false } else { localRight = false }
+            check(left: localLeft, right: localRight)
+            return event
+        }
+
+        let wasSuppressed = suppressArrows
+        if event.keyCode == 123 {
+            localLeft = isDown
+        } else {
+            localRight = isDown
+        }
+        check(left: localLeft, right: localRight)
+        if suppressArrows || (!isDown && wasSuppressed) { return nil }
+        guard !hasModifiers else { return event }
+        guard canNavigate() else { return event }
+        if !isDown {
+            flush()
+            return event
+        }
+        if event.isARepeat { return event }
+        flush()
+        pending = event
+        let work = DispatchWorkItem { [weak self] in self?.flush() }
+        delivery = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        return nil
+    }
+
+    func handleGlobalKey(keyCode: UInt16, isDown: Bool, modifiers: NSEvent.ModifierFlags = [], ignoreActiveCheck: Bool = false) {
+        guard isEnabled(), ignoreActiveCheck || !NSApp.isActive else { return }
+        guard keyCode == 123 || keyCode == 124 else { return }
+        let hasModifiers = !modifiers.intersection(Self.chordDisallowedModifiers).isEmpty
+        if isDown && hasModifiers {
+            if keyCode == 123 { globalLeft = false } else { globalRight = false }
+            check(left: globalLeft, right: globalRight)
+            return
+        }
         if keyCode == 123 {
             globalLeft = isDown
             let otherDown = CGEventSource.keyState(.hidSystemState, key: 124)
             globalRight = isDown ? (globalRight || otherDown) : (globalRight && otherDown)
-        } else if keyCode == 124 {
+        } else {
             globalRight = isDown
             let otherDown = CGEventSource.keyState(.hidSystemState, key: 123)
             globalLeft = isDown ? (globalLeft || otherDown) : (globalLeft && otherDown)
-        } else {
-            return
         }
         check(left: globalLeft, right: globalRight)
     }

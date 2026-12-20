@@ -100,18 +100,45 @@ extension ReaderApp {
                     let result = await Task.detached(priority: .userInitiated) { Result { try importer(url, library) } }.value
                     switch result {
                     case .success(let imported):
-                        let previousBooks = state.books
-                        state.books.append(imported.book)
                         recordPosition()
-                        switch await persistence.flush(state) {
+                        var flushResult: Result<Void, Error> = .success(())
+                        while true {
+                            var candidate = state
+                            candidate.books.append(imported.book)
+                            let result = await persistence.flush(candidate)
+                            switch result {
+                            case .success:
+                                if persistence.lastSavedState?.books.contains(where: { $0.id == imported.book.id }) == true {
+                                    flushResult = .success(())
+                                } else {
+                                    continue
+                                }
+                            case .failure(let error):
+                                flushResult = .failure(error)
+                            }
+                            break
+                        }
+                        switch flushResult {
                         case .success:
+                            state.books.append(imported.book)
+                            if persistence.requested != state || persistence.lastSavedState != state {
+                                if case .failure(let error) = await persistence.flush(state),
+                                   persistence.lastSavedState?.books.contains(where: { $0.id == imported.book.id }) != true {
+                                    state.books.removeAll { $0.id == imported.book.id }
+                                    chapterCache.removeAll(forBookID: imported.book.id)
+                                    persistence.resetRequestedAfterRollback(to: state, discardingBookID: imported.book.id)
+                                    let unpacked = URL(fileURLWithPath: imported.book.directory)
+                                    await Self.removeUnpackedDirectoryIfOwned(unpacked, under: library)
+                                    failures.append("\(url.lastPathComponent)：书架未保存，\(error.localizedDescription)")
+                                    break
+                                }
+                            }
                             chapterCache.insert(imported.text, for: ChapterTextCache.Key(book: imported.book, chapter: 0))
                             lastSuccessful = imported
                         case .failure(let error):
-                            // Roll back in-memory catalog and remove unpacked Books/<uuid> on disk.
-                            state.books = previousBooks
+                            // state.books was never mutated; discard any stale reference and remove unpacked Books/<uuid>.
                             chapterCache.removeAll(forBookID: imported.book.id)
-                            persistence.resetRequestedAfterRollback(to: state)
+                            persistence.resetRequestedAfterRollback(to: state, discardingBookID: imported.book.id)
                             let unpacked = URL(fileURLWithPath: imported.book.directory)
                             await Self.removeUnpackedDirectoryIfOwned(unpacked, under: library)
                             failures.append("\(url.lastPathComponent)：书架未保存，\(error.localizedDescription)")

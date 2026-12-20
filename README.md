@@ -1,12 +1,12 @@
 <div align="center">
 
-# moread
+# Mread
 
 **A quiet place for your books. Anywhere on your Mac.**
 
-A native, local-first EPUB reader with a full reading view and a tiny, transparent window that keeps only the words you need.
+A native, local-first EPUB reader (formerly `moread`) with a full reading view and a tiny, transparent window that keeps only the words you need.
 
-[![macOS](https://img.shields.io/badge/macOS-14%2B-black)](#requirements)
+[![macOS](https://img.shields.io/badge/macOS-15%2B-black)](#requirements)
 [![Swift](https://img.shields.io/badge/Swift-6-orange)](#build-from-source)
 [![License: MIT](https://img.shields.io/badge/License-MIT-lightgrey.svg)](LICENSE)
 [![macOS tests](https://github.com/Mudsuen/moread/actions/workflows/test.yml/badge.svg)](https://github.com/Mudsuen/moread/actions/workflows/test.yml)
@@ -17,7 +17,7 @@ A native, local-first EPUB reader with a full reading view and a tiny, transpare
 
 ## Reading, without the extra chrome
 
-moread is built for people who switch between focused reading and keeping a few lines beside their work. Open a local EPUB, pick a chapter, and read in a conventional window—or shrink it into a borderless, always-on-top reader.
+Mread is built for people who switch between focused reading and keeping a few lines beside their work. Open a local EPUB, pick a chapter, and read in a conventional window—or shrink it into a borderless, always-on-top reader.
 
 The interface is native Swift and AppKit, with a restrained grayscale palette. Books and reading positions stay on your Mac. There are no accounts, subscriptions, analytics, or third-party runtime dependencies.
 
@@ -25,7 +25,7 @@ The interface is native Swift and AppKit, with a restrained grayscale palette. B
 
 **[Download the latest DMG](https://github.com/Mudsuen/moread/releases/latest/download/moread-1.3.4-macOS-arm64.dmg)** · [ZIP alternative](https://github.com/Mudsuen/moread/releases/latest/download/moread-1.3.4-macOS-arm64.zip)
 
-For Apple Silicon Macs running macOS 14 or later. Open the DMG, drag **moread** into **Applications**, eject the disk image, then open the app. With the ZIP, extract it and move `moread.app` into Applications. Quit an existing copy before replacing it; your local library is kept separately.
+For Apple Silicon Macs running macOS 15 or later. Open the DMG, drag **Mread** into **Applications**, eject the disk image, then open the app. With the ZIP, extract it and move `Mread.app` into Applications. Quit an existing copy before replacing it; your local library is kept separately.
 
 **Signing:** this build is signed with an Apple Development certificate and is **not notarized**. Gatekeeper may block the first launch. After attempting to open it, review the warning in **System Settings → Privacy & Security** and use **Open Anyway** only if you trust this download. Managed Macs may prohibit this. Do not disable Gatekeeper. SHA-256 checksums are included with the release; Intel builds are not provided.
 
@@ -62,14 +62,15 @@ Settings follow the system appearance and stay at full brightness. Reading theme
 | **Local reading history** | Automatically save the selected book, chapter, source-text position, preferences, and window geometry. |
 | **Searchable contents** | Browse EPUB chapter titles without leaving the compact reader. |
 
-Resizing retains the current page's first source character. Visual concealment preserves your opacity settings and reading position. Hidden windows and visually concealed content reject paging, scrolling, and chapter-navigation commands; queued arrow events are cancelled when hiding. Opening moread from the Dock or menu bar brings the reader forward with brief location feedback.
+Resizing retains the current page's first source character. Visual concealment preserves your opacity settings and reading position. Hidden windows and visually concealed content reject paging, scrolling, and chapter-navigation commands; queued arrow events are cancelled when hiding. Opening Mread from the Dock or menu bar brings the reader forward with brief location feedback.
 
 ## Requirements
 
-- macOS 14 or later.
+- macOS 15 or later.
 - Xcode 16 or later, or a compatible Swift 6 toolchain, for building from source.
 - An unencrypted EPUB file or an unpacked EPUB directory.
 - Optional macOS screen-recording permission for adaptive text contrast.
+- Optional macOS Accessibility permission for using the `←+→` visibility chord while another app is active.
 
 The current interface is primarily in Chinese. Apple Silicon has been tested; Intel compatibility has not been verified. Prebuilt Apple Silicon DMG and ZIP downloads are available in Releases. They are development-signed, not notarized.
 
@@ -82,13 +83,13 @@ swift build
 swift run MudsReader
 ```
 
-The package and executable retain the original internal name `MudsReader`; the application is named **moread**.
+The package and executable retain the original internal name `MudsReader` (and bundle identifier `com.muds.reader`); the application is named **Mread**.
 
 To create a signed application bundle:
 
 ```sh
 ./scripts/package.sh
-open build/moread.app
+open build/Mread.app
 ```
 
 Packaging requires a valid Apple Development signing identity in your Keychain. The script selects an available identity; set `CODE_SIGN_IDENTITY` explicitly if you have more than one. No certificate or private key is included in this repository.
@@ -128,7 +129,7 @@ Open Settings → **操作** (Controls) for the built-in shortcut reference and 
 | Show the reader | Click its Dock icon or left-click the menu bar book icon |
 | Menu bar actions | Right-click the menu bar book icon |
 
-Page keys apply while the reading text has focus; modified arrow keys retain native text-selection behavior. Closing Settings or Contents with ⌘W closes that panel while leaving the reader visible. Most other shortcuts apply while moread has focus. The two-arrow visibility chord checks current key state while the app is running; its state machine is tested, but physical-keyboard behavior across other apps still needs broader validation. Within moread, a single horizontal arrow is briefly deferred to distinguish it from the chord.
+Page keys apply while the reading text has focus; modified arrow keys retain native text-selection behavior. Closing Settings or Contents with ⌘W or Esc closes that panel while leaving the reader visible. Most other shortcuts apply while Mread has focus. The two-arrow visibility chord checks bare horizontal arrow keys while the app is running (modified arrow shortcuts are ignored) and requires macOS Accessibility permission across other apps. Within Mread, a single horizontal arrow is briefly deferred to distinguish it from the chord.
 
 ## Privacy and local data
 
@@ -142,13 +143,13 @@ The sibling `library.json` stores the library, per-book chapter and UTF-16 text 
 
 Original EPUBs and the Apple Books database are never edited. There is no cloud sync or content upload.
 
-**Adaptive contrast is optional.** ScreenCaptureKit requests only the reader's region on its current display and excludes moread itself. Captured pixels remain in memory: they are not recorded, saved, or uploaded, and audio is not requested. Sampling stops when adaptation is disabled, the background is opaque, normal mode is active, or the reader is hidden.
+**Adaptive contrast is optional.** ScreenCaptureKit requests only the reader's region on its current display and excludes Mread itself. Captured pixels remain in memory: they are not recorded, saved, or uploaded, and audio is not requested. Sampling pauses automatically when adaptation is disabled, screen permission is missing, the display sleeps, the window is occluded, the background is opaque, normal mode is active, or the reader is hidden.
 
 A whole-window background median and a small switching threshold reduce incorrect colors and flicker. Old-position captures are discarded after window movement, and temporary capture failures retain the last valid colors. Highly detailed or rapidly changing backgrounds can still reduce readability; an opaque background remains available in settings.
 
 ## Scope and limitations
 
-moread renders EPUB **text**, rather than reproducing publisher page layouts. It currently does not support PDF, DRM-protected books, image-heavy layouts, annotations, bookmarks, iCloud reading-position sync, or iOS. Progress is chapter-weighted rather than an exact whole-book page count. Continuous scrolling is scoped to the current chapter.
+Mread renders EPUB **text**, rather than reproducing publisher page layouts. It currently does not support PDF, DRM-protected books, image-heavy layouts, annotations, bookmarks, iCloud reading-position sync, or iOS. Progress is chapter-weighted rather than an exact whole-book page count. Continuous scrolling is scoped to the current chapter.
 
 This is an actively developed personal reading tool. Contributions and reproducible bug reports are welcome; compatibility and accessibility across different hardware and macOS configurations need continued testing.
 
