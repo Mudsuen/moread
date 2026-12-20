@@ -59,6 +59,10 @@ final class ReaderWorkflowTests: XCTestCase {
         XCTAssertNil(saved.positions[b.id])
         app.table.dataSource = app; app.search.stringValue = "章节 2"; app.filterChapters()
         XCTAssertEqual(app.filtered,[1]); XCTAssertEqual(app.table.selectedRow,0)
+        app.search.stringValue = "#10"; app.filterChapters()
+        XCTAssertEqual(app.filtered, [9]); XCTAssertEqual(app.table.selectedRow, 0)
+        app.search.stringValue = "#11"; app.filterChapters()
+        XCTAssertTrue(app.filtered.isEmpty); XCTAssertEqual(app.table.selectedRow, -1)
     }
 
     func testModifiedArrowKeysUseNativeTextSelection() {

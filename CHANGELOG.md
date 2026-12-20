@@ -2,6 +2,12 @@
 
 All notable changes to Mread (formerly moread / MudsReader) are documented in this file.
 
+## [1.4.3] - 2026-12-20
+
+### Improved
+- Jump to a chapter by typing its one-based number with a # prefix in either chapter picker. Search title words in any order.
+- Reuse the visible text offset and chapter length during scrolling and skip redundant label updates.
+
 ## [1.4.2] - 2026-12-13
 
 ### Changed

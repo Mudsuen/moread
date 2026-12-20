@@ -2,6 +2,17 @@ import XCTest
 @testable import ReaderCore
 
 final class ReaderRoundTwoTests: XCTestCase {
+    func testChapterJumpAndMultiWordSearchShareOrdering() {
+        let chapters = [Chapter(title: "第一节 Swift 导读", path: "a"), Chapter(title: "附录 12", path: "b")]
+        XCTAssertEqual(chapters.matchingChapterIndices("  #2  "), [1])
+        XCTAssertEqual(chapters.matchingChapterIndices("导读 swift"), [0])
+        XCTAssertEqual(chapters.matchingChapterIndices("12"), [1])
+        XCTAssertEqual(chapters.matchingChapterIndices("  "), [0, 1])
+        for invalid in ["#0", "#-1", "#3"] {
+            XCTAssertTrue(chapters.matchingChapterIndices(invalid).isEmpty)
+        }
+    }
+
     var root: URL!
     override func setUpWithError() throws { root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString); try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
     override func tearDownWithError() throws { try FileManager.default.removeItem(at: root) }

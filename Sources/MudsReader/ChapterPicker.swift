@@ -17,7 +17,7 @@ final class ChapterTable: NSTableView {
     override init() {
         super.init(); panel.title = "目录"; panel.level = .floating; panel.isReleasedWhenClosed = false; panel.delegate = self; panel.titlebarAppearsTransparent = true
         let root = NSView(); root.wantsLayer = true; panel.contentView = root
-        search.placeholderString = "搜索章节"; search.delegate = self; search.controlSize = .small; search.focusRingType = .none; search.setAccessibilityLabel("目录搜索")
+        search.placeholderString = "搜索章节或输入 #序号"; search.delegate = self; search.controlSize = .small; search.focusRingType = .none; search.setAccessibilityLabel("目录搜索")
         let scroll = NSScrollView(); scroll.drawsBackground = false; scroll.hasVerticalScroller = true; scroll.autohidesScrollers = true; scroll.documentView = table
         let col = NSTableColumn(identifier:NSUserInterfaceItemIdentifier("chapter")); col.width = 258; table.addTableColumn(col)
         table.headerView = nil; table.rowHeight = 29; table.backgroundColor = .clear; table.style = .plain; table.delegate = self; table.dataSource = self; table.target = self; table.action = #selector(choose); table.activateSelection = { [weak self] in self?.choose() }; table.setAccessibilityLabel("章节目录")
@@ -42,8 +42,8 @@ final class ChapterTable: NSTableView {
         return false
     }
     private func reload() {
-        let query = search.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
-        filtered = chapters.indices.filter { query.isEmpty || chapters[$0].title.localizedCaseInsensitiveContains(query) }; table.reloadData()
+        filtered = chapters.matchingChapterIndices(search.stringValue)
+        table.reloadData()
         if !filtered.isEmpty { let row = filtered.firstIndex(of:current) ?? 0; table.selectRowIndexes(IndexSet(integer:row),byExtendingSelection:false); table.scrollRowToVisible(row) }
     }
     func numberOfRows(in tableView:NSTableView) -> Int { filtered.count }

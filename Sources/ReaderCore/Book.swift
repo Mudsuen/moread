@@ -4,6 +4,21 @@ public struct Chapter: Codable, Equatable, Sendable {
     public let title: String
     public let path: String
 }
+
+extension Array where Element == Chapter {
+    public func matchingChapterIndices(_ input: String) -> [Int] {
+        let query = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return Array<Int>(indices) }
+        if query.first == "#", let number = Int(query.dropFirst()) {
+            return number > 0 && number <= count ? [number - 1] : []
+        }
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return indices.filter { index in
+            terms.allSatisfy { self[index].title.localizedCaseInsensitiveContains($0) }
+        }
+    }
+}
+
 public struct Book: Codable, Identifiable, Equatable, Sendable {
     public var id: String
     public let title: String

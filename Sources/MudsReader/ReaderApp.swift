@@ -11,7 +11,11 @@ import UniformTypeIdentifiers
     let table = ChapterTable(), search = NSSearchField(), bookPicker = NSPopUpButton()
     let titleLabel = NSTextField(labelWithString: "moread"), subtitleLabel = NSTextField(labelWithString: "")
     let progressLabel = NSTextField(labelWithString: ""), chapterLabel = NSTextField(labelWithString: "")
-    var state = LibraryState(), currentChapter = 0, currentText = "", filtered: [Int] = []
+    var state = LibraryState(), currentChapter = 0, filtered: [Int] = []
+    var currentText = "" {
+        didSet { chapterLength = max(1, currentText.utf16.count) }
+    }
+    private var chapterLength = 1
     var isStealth = false, importing = false, rendering = false
     var restoringWindows = true
     var settings: NSPanel?, statusItem: NSStatusItem!, saveWork: DispatchWorkItem?
@@ -293,7 +297,7 @@ import UniformTypeIdentifiers
         let brand = NSTextField(labelWithString: "moread"); brand.font = .systemFont(ofSize: 18, weight: .semibold); brand.textColor = MUTokens.AppKit.ink
         let local = NSTextField(labelWithString: "我的书架"); local.font = .systemFont(ofSize: 11, weight: .medium); local.textColor = MUTokens.AppKit.ink4
         bookPicker.target = self; bookPicker.action = #selector(selectBook); bookPicker.setAccessibilityLabel("我的书架")
-        search.placeholderString = "搜索章节"; search.focusRingType = .none; search.delegate = self; search.setAccessibilityLabel("搜索章节")
+        search.placeholderString = "搜索章节或输入 #序号"; search.focusRingType = .none; search.delegate = self; search.setAccessibilityLabel("搜索章节")
         let importButton = NSButton(title: "导入书籍", image: NSImage(systemSymbolName: "plus", accessibilityDescription: nil)!, target: self, action: #selector(importBook)); importButton.bezelStyle = .rounded
         let tableScroll = NSScrollView(); tableScroll.documentView = table; tableScroll.hasVerticalScroller = true; tableScroll.autohidesScrollers = true; tableScroll.drawsBackground = false
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("chapter")); column.width = 207; table.addTableColumn(column); table.headerView = nil; table.backgroundColor = .clear; table.rowHeight = 34; table.style = .sourceList; table.delegate = self; table.dataSource = self; table.target = self; table.action = #selector(selectChapter); table.setAccessibilityLabel("章节目录")
@@ -376,7 +380,13 @@ import UniformTypeIdentifiers
         surface.text.turnPage = { [weak self] in self?.turnPage($0) }
         surface.text.hideReader = { [weak self] in self?.hideReader() }
         surface.text.menu = contextMenu()
-        surface.didScroll = { [weak self] in guard let self, !self.rendering else { return }; self.recordPosition(); self.updateProgress(); self.scheduleSave() }
+        surface.didScroll = { [weak self, weak surface] in
+            guard let self, !self.rendering, self.active === surface else { return }
+            let character = self.active.visibleCharacter()
+            self.recordPosition(character: character)
+            self.updateProgress(character: character)
+            self.scheduleSave()
+        }
     }
     func refreshLibrary() {
         bookPicker.removeAllItems()
@@ -427,9 +437,7 @@ import UniformTypeIdentifiers
         return false
     }
     func filterChapters() {
-        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let chapters = book?.chapters ?? []
-        filtered = chapters.indices.filter { query.isEmpty || chapters[$0].title.localizedCaseInsensitiveContains(query) }
+        filtered = book?.chapters.matchingChapterIndices(search.stringValue) ?? []
         table.reloadData(); selectCurrentRow()
     }
     func selectCurrentRow() {
@@ -543,17 +551,19 @@ import UniformTypeIdentifiers
         syncHoverToolbar()
         refreshVisibleSettings(); persist()
     }
-    func recordPosition() {
+    func recordPosition(character: Int? = nil) {
         guard !rendering, let book, displayedBookID == book.id else { return }
-        state.positions[book.id] = ReadingPosition(chapter: currentChapter, character: active.visibleCharacter(), legacyCharacter: state.positions[book.id]?.legacyCharacter, legacyChapter: state.positions[book.id]?.legacyChapter)
+        state.positions[book.id] = ReadingPosition(chapter: currentChapter, character: character ?? active.visibleCharacter(), legacyCharacter: state.positions[book.id]?.legacyCharacter, legacyChapter: state.positions[book.id]?.legacyChapter)
     }
-    func updateProgress() {
+    func updateProgress(character: Int? = nil) {
         guard let book, displayedBookID == book.id else { return }
-        chapterLabel.stringValue = book.chapters[currentChapter].title
-        let fraction = Double(active.visibleCharacter()) / Double(max(1, (currentText as NSString).length))
+        let title = book.chapters[currentChapter].title
+        if chapterLabel.stringValue != title { chapterLabel.stringValue = title }
+        let fraction = Double(character ?? active.visibleCharacter()) / Double(chapterLength)
         let percent = 100 * (Double(currentChapter) + fraction) / Double(book.chapters.count)
         let page = pModePageLabel
-        progressLabel.stringValue = page + String(format: "%d / %d  ·  %.1f%%", currentChapter + 1, book.chapters.count, percent)
+        let progress = page + String(format: "%d / %d  ·  %.1f%%", currentChapter + 1, book.chapters.count, percent)
+        if progressLabel.stringValue != progress { progressLabel.stringValue = progress }
     }
     var pModePageLabel: String { state.preferences.readingMode == .paged ? "\(active.pageIndex + 1)/\(max(1, active.pageRanges.count)) 页  ·  " : "" }
     @objc func toggleReadingMode() { setReadingMode(state.preferences.readingMode == .paged ? .scrolling : .paged) }
